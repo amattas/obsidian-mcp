@@ -1,0 +1,9 @@
+{
+  "name": "obsidian-mcp-ob",
+  "version": "0.0.0",
+  "private": true,
+  "description": "Pinned Obsidian headless sync CLI (ob) used by obsidian-mcp",
+  "dependencies": {
+    "obsidian-headless": "0.0.14"
+  }
+}
