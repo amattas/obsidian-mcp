@@ -1,0 +1,178 @@
+# Obsidian MCP Server
+
+A Model Context Protocol (MCP) server that gives an LLM client access to an Obsidian vault: browse the folder tree and the link graph, read notes, make whole-file, line-range and insert edits, create notes and folders, move or rename with link repair, and soft-delete. The server also supervises `ob sync --continuous` (Obsidian's headless sync CLI, npm package `obsidian-headless`), so the vault on disk stays in sync with Obsidian Sync and the user's other devices.
+
+The container image and the Helm chart (GKE, 5Gi RWO volume at `/data`, single replica) are maintained separately from this README.
+
+## Features
+
+- **Navigation**: folder listings, a compact tree of the whole vault, search by name/alias, content or tag
+- **Link graph**: outgoing links and backlinks resolved the way Obsidian resolves them, graph neighborhoods, tag counts
+- **Safe editing**: every read returns the file's SHA-256; edits accept it as `expected_sha256` and fail with `conflict` instead of overwriting a change made by sync
+- **Atomic writes**: temp file in the same folder, fsync, rename; the sync watcher never sees a half-written note
+- **Move with link repair**: wikilinks and Markdown links in other notes (and relative links inside moved notes) are rewritten
+- **Soft delete**: deleted items go to the vault's `.trash/`, recoverable in Obsidian
+- **Confinement**: paths are vault-relative; `..`, absolute paths, symlinks and dot-folders (`.obsidian`, `.trash`) are refused
+- **HTTP API** with dual-factor path authentication
+
+## Available MCP Tools
+
+Every tool returns a JSON object with `"ok": true` plus its payload, or `"ok": false` with `"error": {"code", "message", ...}`. Tools never raise. All tools are annotated `openWorldHint: false`.
+
+| Tool | Purpose | Annotations |
+|---|---|---|
+| `list_directory(path="", depth=1)` | Files and folders in one folder | read-only |
+| `get_vault_tree(depth=3)` | Compact text tree of the whole vault | read-only |
+| `search_notes(query, scope="name", limit=50)` | Substring search; `scope` is `name`, `content` or `tag` | read-only |
+| `get_note_metadata(path)` | Frontmatter, aliases, tags, headings, link counts, size, modified, sha256, line_count | read-only |
+| `get_outgoing_links(path)` | Links written in a note, resolved | read-only |
+| `get_backlinks(path)` | Notes linking to a note, with line and context | read-only |
+| `get_graph_neighborhood(path, depth=1, limit=200)` | Nodes and edges around a note | read-only |
+| `list_tags()` | Every tag with its note count | read-only |
+| `read_note(path, start_line=None, end_line=None, line_numbers=False)` | Whole note or a 1-based inclusive line range | read-only |
+| `create_note(path, content, overwrite=False)` | New note; `overwrite=true` replaces an existing one | destructive, idempotent |
+| `update_note(path, content, expected_sha256=None)` | Replace a note's whole text | destructive, idempotent |
+| `replace_lines(path, start_line, end_line, content, expected_sha256=None)` | Replace (or, with empty `content`, delete) a line range | destructive |
+| `insert_lines(path, before_line, content, expected_sha256=None)` | Insert before a line; `line_count + 1` appends | additive |
+| `create_directory(path)` | Folder and missing parents | additive, idempotent |
+| `move_path(source, destination, update_links=True)` | Move or rename a file or folder, repairing links | destructive, idempotent |
+| `delete_path(path)` | Move to `.trash/` | destructive, idempotent |
+| `sync_status()` | State of the `ob sync` supervisor | read-only |
+
+Read-only tools are also marked idempotent.
+
+### Editing protocol
+
+1. `read_note(path, line_numbers=True)` returns the text with `"<n>| "` prefixes, plus the whole file's `sha256` and `line_count` (also for ranges).
+2. Call `replace_lines`, `insert_lines` or `update_note` with that `sha256` as `expected_sha256`.
+3. Each successful edit returns the new `sha256` for the next edit.
+4. On `conflict` (the error carries `current_sha256`), the file changed in between, usually because Obsidian Sync downloaded a remote edit: re-read, re-apply, retry.
+
+Lines are 1-based and ranges inclusive. For long notes, call `get_note_metadata` first (it lists headings with line numbers) and read ranges instead of the whole file.
+
+### Error codes
+
+`invalid_path`, `invalid_range`, `invalid_argument`, `not_found`, `already_exists`, `conflict`, `too_large`, `not_text`, `not_a_directory`, `is_a_directory`, `internal_error`. Unexpected failures are logged with a traceback and returned as `internal_error` with a generic message; no server paths or exception text reach the client. Listings over 10,000 entries fail with `too_large`; use a smaller depth or list one folder at a time.
+
+### Move and link repair
+
+`move_path` plans the link rewrites before moving, performs the move, then writes each rewrite only if that note still has the content the plan was computed from (the sync process can change files at any time). Notes that changed are returned in `links_skipped` with a reason; the move itself is never rolled back for that. If the move fails, nothing is rewritten.
+
+## Authentication
+
+The MCP endpoint is served only under a path that carries the API key and a hash of it:
+
+```
+https://your-domain.com/app/{MCP_API_KEY}/{HASH}/mcp
+```
+
+`HASH` is the hex **SHA-256** of `MD5_SALT + MCP_API_KEY` (or of the key alone when no salt is set). The variable is called `MD5_SALT` for compatibility with the sibling servers; no MD5 is involved.
+
+- `/app/health` is public and returns only status, version, whether services are initialized, and the sync state.
+- Any other path under `/app/` is answered with an empty 404 after a 30-second delay (anti-brute-force). Failed attempts are logged with the source IP, never with the path.
+- The key may contain only letters, digits, `-` and `_`. Generate one with `openssl rand -hex 32`.
+- Without `MCP_API_KEY` the server runs unauthenticated at `/mcp`. Use that only on a trusted local machine.
+
+Calculate the endpoint URL with `scripts/verify_auth.py` (it redacts the key and hash unless you pass `--show-secrets`):
+
+```bash
+python scripts/verify_auth.py --api-key "$MCP_API_KEY" --md5-salt "$MD5_SALT" --domain your-domain.com --show-secrets
+python scripts/verify_auth.py --domain localhost:8080 --no-https   # reads MCP_API_KEY / MD5_SALT from the environment
+```
+
+## Configuration
+
+The server reads the environment, plus `.env` and `.env.local` in the working directory and in `src/` (existing environment variables win).
+
+### Server
+
+| Variable | Default | Description |
+|---|---|---|
+| `MCP_API_KEY` | unset (unauthenticated) | API key in the endpoint path |
+| `MD5_SALT` | empty | Salt prepended to the key before SHA-256 hashing |
+| `HOST` | `0.0.0.0` | Bind address |
+| `PORT` | `8080` | Listen port |
+| `DEBUG` | `false` | `true` enables debug logging |
+| `VAULT_PATH` | required | Vault directory; created (mode 0700) if missing |
+| `MAX_FILE_BYTES` | `2000000` | Largest file read, written or indexed, in bytes |
+
+### Obsidian Sync
+
+| Variable | Default | Description |
+|---|---|---|
+| `OBSIDIAN_SYNC_ENABLED` | `true` | `false` runs the server without `ob sync` |
+| `OB_PATH` | `ob` | Path to the `ob` executable |
+| `OBSIDIAN_VAULT` | unset | Remote vault name or id; required until the vault directory is linked |
+| `OBSIDIAN_DEVICE_NAME` | `obsidian-mcp` | Device name shown in Obsidian Sync (ob's own default is the hostname, which changes on every rollout) |
+| `OBSIDIAN_EMAIL` | unset | Obsidian account email; required whenever a login is needed |
+| `OBSIDIAN_PASSWORD` | unset | Obsidian account password; required whenever a login is needed |
+| `OBSIDIAN_VAULT_PASSWORD` | unset | End-to-end encryption password of the remote vault (for the first link) |
+| `OBSIDIAN_TOTP_SECRET` | unset | Base32 TOTP seed if the account uses 2FA; the server derives the current code |
+| `XDG_CONFIG_HOME` | `$HOME/.config` | On Linux, `ob` keeps its state in `$XDG_CONFIG_HOME/obsidian-headless`; point it at persistent storage |
+
+`OBSIDIAN_SYNC_ENABLED` accepts `1/true/yes/on` and `0/false/no/off`; any other value, a missing `VAULT_PATH` with sync enabled, or an invalid TOTP seed puts sync in the `failed` state at startup.
+
+## How sync works
+
+When the HTTP server starts, a supervisor runs in the background (the server is healthy and serves the vault while it settles):
+
+1. **Bootstrap** (before every start or restart, idempotent, local checks only):
+   - `ob sync-list-local --json`: is `VAULT_PATH` already linked?
+   - `ob sync-status`: is a login token stored?
+   - If either is missing: `ob login --email ... [--mfa <code>]` with the password on stdin, then (if not linked) `ob sync-setup --vault $OBSIDIAN_VAULT --path $VAULT_PATH --device-name ...` with the vault password on stdin. Passwords never go on the command line; only the email and the 30-second TOTP code do.
+2. **Run** `ob sync --path $VAULT_PATH --continuous` as a child in its own process group, with an allow-listed environment (no `OBSIDIAN_*`, `MCP_*` or cloud credentials).
+3. **Supervise**: transient failures back off from 2 s to 5 min; credential or configuration failures (bad password, missing vault, expired subscription, missing native addon) go to `failed` and back off from 15 min to 6 h. A rejected token triggers one fresh login. All `ob` output is redacted before it is logged.
+4. **Stop** on shutdown: SIGTERM to the group, SIGKILL after 20 s.
+
+`sync_status()` and `/app/health` report the state: `disabled`, `starting`, `bootstrapping`, `running`, `backoff`, `failed` or `stopped`.
+
+### Where `ob` keeps state
+
+On Linux `ob` uses `$XDG_CONFIG_HOME/obsidian-headless` (else `$HOME/.config/obsidian-headless`); on macOS and Windows, `$HOME/.obsidian-headless`. It holds:
+
+- `auth_token`: the account login token
+- `sync/<vaultId>/config.json`: the linked vault path and the **derived vault encryption key**
+- `sync/<vaultId>/state.db`: the sync database
+- `sync/<vaultId>/sync.log`: all `ob sync` output, appended and never rotated
+
+In a container set `XDG_CONFIG_HOME=/data/ob-config` so the login and the vault link survive restarts. `ob` matches `--path` against the stored path lexically, so always use the same spelling of `VAULT_PATH`.
+
+`ob` also writes `.obsidian/` and a lock directory `.obsidian/.sync.lock` inside the vault, and ignores every path with a component starting with `.`. Only one `ob sync` may run per vault.
+
+## Local development
+
+Requirements: conda (Miniforge), Python 3.14, Node.js 22 or later (only to run sync).
+
+```bash
+conda create -n obsidian-mcp -c conda-forge python=3.14
+conda activate obsidian-mcp
+pip install -e ".[dev]"
+
+# Run the tests (coverage floor 80%) and the lint gate
+pytest -q
+ruff check . && ruff format --check . && mypy src && bandit -q -r src
+```
+
+Run the HTTP server against a scratch vault without sync:
+
+```bash
+VAULT_PATH=$PWD/scratch-vault OBSIDIAN_SYNC_ENABLED=false MCP_API_KEY=dev-key-0123456789 \
+  python -m src.server_remote
+python scripts/verify_auth.py --api-key dev-key-0123456789 --domain localhost:8080 --no-https --show-secrets
+```
+
+`python -m src.server` serves the same tools over stdio, without the sync supervisor.
+
+To run sync locally, install the pinned CLI with `npm ci` (the repository's `.npmrc` disables install scripts and enforces a release-age cooldown) and set `OB_PATH=$PWD/node_modules/.bin/ob`. `ob sync` also needs the `better-sqlite3` native addon, whose install script is disabled by that `.npmrc`; build that one package explicitly (`npm rebuild better-sqlite3`) after reviewing it. Without it the supervisor reports `failed` with a clear reason.
+
+## Security notes
+
+- **Secrets at rest**: the `ob` state directory holds the account token and the derived vault encryption key. On the deployment they live on the `/data` volume; anyone who can read that volume can read the vault. Protect it like the passwords themselves.
+- **Key in the URL**: the API key and its hash are part of the endpoint path. Use HTTPS only, keep access logs off (the server disables uvicorn's access log and redacts the key and hash from uvicorn's loggers), and make sure proxies in front do not log paths.
+- **Credentials in the pod**: the account and vault passwords come from the environment (on GKE: 1Password, then GCP Secret Manager, then an ExternalSecret) and reach `ob` on stdin. Only the email and the short-lived TOTP code appear in the process list during login.
+- **One sync client per device**: do not run the Obsidian desktop app's Sync and headless sync on the same device; they would sync the same files against each other.
+- **Tool access is full read/write** to the vault (dot-folders excepted). Treat the endpoint URL as a credential.
+
+## Out of scope
+
+Binary attachment upload and editing, Obsidian Publish, and editing `.obsidian` configuration.

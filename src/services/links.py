@@ -5,6 +5,7 @@ may modify files at any time, so every query rescans the tree by
 ``(mtime_ns, size)`` and reparses only what changed.
 """
 
+import hashlib
 import logging
 import os
 import posixpath
@@ -881,6 +882,29 @@ class LinkIndex:
                     if updated != entry.text:
                         result[src_post] = updated
             return result
+
+    def plan_link_updates_with_hashes(
+        self, old_path: str, new_path: str
+    ) -> tuple[dict[str, str], dict[str, str]]:
+        """``plan_link_updates`` plus the SHA-256 of each planned note's source text.
+
+        The second mapping has the same keys (paths after the move) and holds the
+        hash of the text each rewrite was computed from, so a caller can skip a note
+        that changed on disk between planning and writing.
+        """
+        with self._lock:  # no refresh can happen between the plan and the hashes
+            plan = self.plan_link_updates(old_path, new_path)
+            if not plan:
+                return plan, {}
+            moves = self._plan_moves(_clean_path(old_path), _clean_path(new_path))
+            before = {post: pre for pre, post in moves.items()}
+            hashes = {
+                path: hashlib.sha256(
+                    (self._entries[before.get(path, path)].text or "").encode("utf-8")
+                ).hexdigest()
+                for path in plan
+            }
+            return plan, hashes
 
     def _plan_moves(self, old: str, new: str) -> dict[str, str]:
         if old == new:

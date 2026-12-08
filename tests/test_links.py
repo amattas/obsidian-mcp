@@ -1,3 +1,4 @@
+import hashlib
 import os
 from pathlib import Path
 
@@ -490,6 +491,20 @@ def test_metadata(tmp_path):
 def test_plan_link_updates(tmp_path, files, old, new, expected):
     index = LinkIndex(make_vault(tmp_path, files))
     assert index.plan_link_updates(old, new) == expected
+
+    # The hashed variant returns the same plan plus, per planned note, the SHA-256 of
+    # the text the rewrite was computed from (moved notes: their pre-move text).
+    def pre_move(path: str) -> str:
+        if path == new or path.startswith(new + "/"):
+            return old + path[len(new) :]
+        return path
+
+    plan, hashes = index.plan_link_updates_with_hashes(old, new)
+    assert plan == expected
+    assert hashes == {
+        path: hashlib.sha256(files[pre_move(path)].encode()).hexdigest()
+        for path in expected
+    }
 
 
 @pytest.mark.parametrize(

@@ -6,15 +6,25 @@ An MCP server for an Obsidian vault kept in sync with Obsidian headless sync
 import logging
 import os
 import threading
+import unicodedata
+from collections.abc import Callable
 from pathlib import Path
+from typing import Any
 
 from dotenv import dotenv_values
 from fastmcp import FastMCP
 
 from ._version import __version__
-from .services.links import LinkIndex
-from .services.sync import SyncConfig, SyncSupervisor
-from .services.vault import Vault
+from .services.links import MAX_DEPTH as MAX_GRAPH_DEPTH
+from .services.links import (
+    MAX_NEIGHBORHOOD_LIMIT,
+    MAX_SEARCH_LIMIT,
+    LinkIndex,
+    NoteNotFoundError,
+    SearchScope,
+)
+from .services.sync import SyncConfig, SyncState, SyncSupervisor
+from .services.vault import MAX_LIST_DEPTH, MAX_LIST_ENTRIES, Vault, VaultError
 
 # Load environment variables with correct precedence
 config: dict[str, str | None] = {}
@@ -135,6 +145,1059 @@ def initialize_services() -> None:
 # Tool functions (@mcp.tool) are added here. Use get_vault(), get_link_index()
 # and get_sync_supervisor() to reach the services; do not create them directly.
 # ---------------------------------------------------------------------------
+#
+# Each tool is a thin `*_tool` wrapper (registered with FastMCP) around a plain
+# function of the same name that tests call directly. The plain functions never
+# raise: they return `{"ok": True, ...payload}` or
+# `{"ok": False, "error": {"code", "message", ...details}}`. The tools are plain
+# `def`s, so FastMCP runs them in its worker threadpool and the blocking vault
+# I/O never stalls the event loop.
+
+_INTERNAL_ERROR_MESSAGE = "internal error; see the server log for details"
+_LISTING_HINT = (
+    "Retry with a smaller depth, or list one folder at a time with "
+    "list_directory(path=...)."
+)
+_CONFLICT_SKIP_REASON = (
+    "changed on disk after the link rewrite was planned (probably by Obsidian Sync); "
+    "its links were not updated"
+)
+
+_PATHS_NOTE = """Paths are vault-relative POSIX paths with no leading slash, e.g.
+`Projects/Plan.md`; `""` is the vault root where allowed. Names starting with `.`
+(`.obsidian`, `.trash`, ...) are not accessible."""
+
+_ERRORS_NOTE = """## Errors
+Failures return `{"ok": false, "error": {"code", "message", ...}}` and never raise.
+Codes: `invalid_path`, `invalid_range`, `invalid_argument`, `not_found`,
+`already_exists`, `conflict` (with `current_sha256`), `too_large`, `not_text`,
+`not_a_directory`, `is_a_directory`, `internal_error`."""
+
+_EDIT_PROTOCOL = """## Editing protocol
+1. `read_note(path, line_numbers=True)`: keep the returned `sha256` and line numbers.
+2. Edit, passing that `sha256` as `expected_sha256`.
+3. Every successful edit returns the file's new `sha256`; pass it to the next edit.
+   Line numbers after an edited range shift; re-read when unsure.
+4. Error `conflict` means the file changed since you read it (another edit or
+   Obsidian Sync). Re-read the note, re-apply the change to the new text, retry.
+   Do not just resend the same edit with `current_sha256`.
+
+Lines are 1-based and ranges are inclusive. Line-number prefixes from
+`read_note(line_numbers=True)` (`"12| "`) are display only: never write them back."""
+
+
+def reset_services() -> None:
+    """Drop the cached service instances (test-only; the next call recreates them)."""
+    global _vault, _link_index, _sync_supervisor
+
+    with _services_lock:
+        _vault = None
+        _link_index = None
+        _sync_supervisor = None
+
+
+def _error(code: str, message: str, **details: Any) -> dict[str, Any]:
+    return {"ok": False, "error": {"code": code, "message": message, **details}}
+
+
+def _run(
+    tool: str,
+    operation: Callable[[], dict[str, Any]],
+    *,
+    too_large_hint: str | None = None,
+) -> dict[str, Any]:
+    """Run a tool body and wrap its result (or failure) in the uniform envelope."""
+    try:
+        return {"ok": True, **operation()}
+    except VaultError as exc:
+        logger.info("%s: %s", tool, exc.code)
+        error = exc.to_dict()
+        if exc.code == "too_large" and too_large_hint:
+            error["message"] = f"{exc.message.rstrip('.')}. {too_large_hint}"
+        return {"ok": False, "error": error}
+    except NoteNotFoundError as exc:
+        logger.info("%s: not_found", tool)
+        return _error("not_found", str(exc))
+    except ValueError as exc:
+        logger.info("%s: invalid_argument", tool)
+        return _error("invalid_argument", str(exc))
+    except Exception:
+        logger.exception("Tool %s failed unexpectedly", tool)
+        return _error("internal_error", _INTERNAL_ERROR_MESSAGE)
+
+
+def _number_lines(text: str, first: int) -> str:
+    """Prefix each line with `<n>| `, keeping the original line endings."""
+    lines = text.split("\n")
+    trailing_newline = lines[-1] == ""
+    if trailing_newline:
+        lines.pop()
+    numbered = "\n".join(f"{first + i}| {line}" for i, line in enumerate(lines))
+    return numbered + ("\n" if trailing_newline and lines else "")
+
+
+def _render_tree(
+    entries: list[dict[str, Any]], indent: str, lines: list[str], counts: list[int]
+) -> None:
+    """Append one line per entry; directories end in `/`, unexpanded ones in `/ …`."""
+    for entry in entries:
+        if entry["type"] == "directory":
+            counts[0] += 1
+            children = entry.get("children")
+            if children is None:
+                lines.append(f"{indent}{entry['name']}/ …")
+            else:
+                lines.append(f"{indent}{entry['name']}/")
+                _render_tree(children, indent + "  ", lines, counts)
+        else:
+            counts[1] += 1
+            lines.append(f"{indent}{entry['name']}")
+
+
+def _same_name(a: str, b: str) -> bool:
+    return unicodedata.normalize("NFC", a).casefold() == (
+        unicodedata.normalize("NFC", b).casefold()
+    )
+
+
+def _require_free_destination(vault: Vault, source: str, destination: str) -> None:
+    """Fail with `already_exists` before link planning, as `Vault.move` would."""
+    if _same_name(source, destination):
+        return  # case-only rename; Vault.move handles it
+    try:
+        vault.stat(destination)
+    except VaultError as exc:
+        if exc.code == "not_found":
+            return
+        raise
+    raise VaultError("already_exists", f"already exists: {destination!r}")
+
+
+# --- plain, testable tool bodies -----------------------------------------------------
+
+
+def list_directory(path: str = "", depth: int = 1) -> dict[str, Any]:
+    def op() -> dict[str, Any]:
+        entries = get_vault().list_directory(path, depth)
+        return {"path": path, "depth": min(depth, MAX_LIST_DEPTH), "entries": entries}
+
+    return _run("list_directory", op, too_large_hint=_LISTING_HINT)
+
+
+def get_vault_tree(depth: int = 3) -> dict[str, Any]:
+    def op() -> dict[str, Any]:
+        entries = get_vault().list_directory("", depth)
+        lines: list[str] = []
+        counts = [0, 0]  # directories, files
+        _render_tree(entries, "", lines, counts)
+        return {
+            "depth": min(depth, MAX_LIST_DEPTH),
+            "tree": "\n".join(lines),
+            "directories": counts[0],
+            "files": counts[1],
+        }
+
+    return _run("get_vault_tree", op, too_large_hint=_LISTING_HINT)
+
+
+def search_notes(
+    query: str, scope: SearchScope = "name", limit: int = 50
+) -> dict[str, Any]:
+    def op() -> dict[str, Any]:
+        results = get_link_index().search(query, scope, limit)
+        effective = max(1, min(limit, MAX_SEARCH_LIMIT))
+        return {
+            "query": query,
+            "scope": scope,
+            "results": results,
+            "count": len(results),
+            "limit": effective,
+            "limit_reached": len(results) >= effective,
+        }
+
+    return _run("search_notes", op)
+
+
+def get_note_metadata(path: str) -> dict[str, Any]:
+    def op() -> dict[str, Any]:
+        meta = get_link_index().metadata(path)
+        vault = get_vault()
+        try:
+            content = vault.read_text(meta["path"])
+        except VaultError as exc:
+            if exc.code not in ("not_text", "too_large"):
+                raise
+            info = vault.stat(meta["path"])
+            return {
+                **meta,
+                "size": info["size"],
+                "modified": info["modified"],
+                "sha256": None,
+                "line_count": None,
+            }
+        return {
+            **meta,
+            "size": content.size,
+            "modified": content.modified,
+            "sha256": content.sha256,
+            "line_count": content.line_count,
+        }
+
+    return _run("get_note_metadata", op)
+
+
+def get_outgoing_links(path: str) -> dict[str, Any]:
+    def op() -> dict[str, Any]:
+        links = get_link_index().outgoing(path)
+        return {"path": path, "links": links, "count": len(links)}
+
+    return _run("get_outgoing_links", op)
+
+
+def get_backlinks(path: str) -> dict[str, Any]:
+    def op() -> dict[str, Any]:
+        backlinks = get_link_index().backlinks(path)
+        return {"path": path, "backlinks": backlinks, "count": len(backlinks)}
+
+    return _run("get_backlinks", op)
+
+
+def get_graph_neighborhood(
+    path: str, depth: int = 1, limit: int = 200
+) -> dict[str, Any]:
+    return _run(
+        "get_graph_neighborhood",
+        lambda: get_link_index().neighborhood(path, depth, limit),
+    )
+
+
+def list_tags() -> dict[str, Any]:
+    def op() -> dict[str, Any]:
+        tags = get_link_index().tags()
+        return {"tags": tags, "count": len(tags)}
+
+    return _run("list_tags", op)
+
+
+def read_note(
+    path: str,
+    start_line: int | None = None,
+    end_line: int | None = None,
+    line_numbers: bool = False,
+) -> dict[str, Any]:
+    def op() -> dict[str, Any]:
+        vault = get_vault()
+        result: dict[str, Any]
+        if start_line is None and end_line is None:
+            note = vault.read_text(path)
+            result = {
+                "path": note.path,
+                "content": note.text,
+                "start_line": 1,
+                "end_line": note.line_count,
+                "line_count": note.line_count,
+                "sha256": note.sha256,
+                "size": note.size,
+                "modified": note.modified,
+            }
+        else:
+            part = vault.read_lines(
+                path, 1 if start_line is None else start_line, end_line
+            )
+            result = {
+                "path": part["path"],
+                "content": part["text"],
+                "start_line": part["start_line"],
+                "end_line": part["end_line"],
+                "line_count": part["line_count"],
+                "sha256": part["sha256"],
+            }
+        if line_numbers:
+            result["content"] = _number_lines(result["content"], result["start_line"])
+        result["line_numbers"] = line_numbers
+        return result
+
+    return _run("read_note", op)
+
+
+def create_note(path: str, content: str, overwrite: bool = False) -> dict[str, Any]:
+    return _run(
+        "create_note",
+        lambda: get_vault().create_file(path, content, overwrite=overwrite),
+    )
+
+
+def update_note(
+    path: str, content: str, expected_sha256: str | None = None
+) -> dict[str, Any]:
+    return _run(
+        "update_note",
+        lambda: get_vault().write_file(path, content, expected_sha256=expected_sha256),
+    )
+
+
+def replace_lines(
+    path: str,
+    start_line: int,
+    end_line: int,
+    content: str,
+    expected_sha256: str | None = None,
+) -> dict[str, Any]:
+    return _run(
+        "replace_lines",
+        lambda: get_vault().replace_lines(
+            path, start_line, end_line, content, expected_sha256=expected_sha256
+        ),
+    )
+
+
+def insert_lines(
+    path: str, before_line: int, content: str, expected_sha256: str | None = None
+) -> dict[str, Any]:
+    return _run(
+        "insert_lines",
+        lambda: get_vault().insert_lines(
+            path, before_line, content, expected_sha256=expected_sha256
+        ),
+    )
+
+
+def create_directory(path: str) -> dict[str, Any]:
+    return _run("create_directory", lambda: get_vault().create_directory(path))
+
+
+def move_path(
+    source: str, destination: str, update_links: bool = True
+) -> dict[str, Any]:
+    def op() -> dict[str, Any]:
+        vault = get_vault()
+        plan: dict[str, str] = {}
+        hashes: dict[str, str] = {}
+        if update_links:
+            # Validate both paths with the vault's rules (and codes) before planning.
+            vault.stat(source)
+            _require_free_destination(vault, source, destination)
+            try:
+                plan, hashes = get_link_index().plan_link_updates_with_hashes(
+                    source, destination
+                )
+            except NoteNotFoundError:
+                pass  # nothing indexed under source (an empty folder): no links to fix
+        moved = vault.move(source, destination)  # on failure nothing is rewritten
+
+        updated: list[str] = []
+        skipped: list[dict[str, str]] = []
+        for path in sorted(plan):
+            try:
+                # The hash check skips a note that changed since planning (e.g. a
+                # sync download); write_file does it under the vault's path lock.
+                vault.write_file(path, plan[path], expected_sha256=hashes[path])
+            except VaultError as exc:
+                reason = (
+                    _CONFLICT_SKIP_REASON if exc.code == "conflict" else exc.message
+                )
+                logger.info("move_path: link rewrite skipped (%s)", exc.code)
+                skipped.append({"path": path, "reason": reason})
+            except Exception:
+                logger.exception("move_path: link rewrite failed")
+                skipped.append({"path": path, "reason": _INTERNAL_ERROR_MESSAGE})
+            else:
+                updated.append(path)
+        return {**moved, "links_updated": updated, "links_skipped": skipped}
+
+    return _run("move_path", op)
+
+
+def delete_path(path: str) -> dict[str, Any]:
+    return _run("delete_path", lambda: get_vault().delete(path))
+
+
+def sync_status() -> dict[str, Any]:
+    def op() -> dict[str, Any]:
+        try:
+            supervisor = get_sync_supervisor()
+        except ValueError as exc:  # SyncConfig.from_env messages never include values
+            return {
+                "state": SyncState.FAILED.value,
+                "pid": None,
+                "restarts": 0,
+                "last_exit_code": None,
+                "last_started": None,
+                "last_error": f"invalid sync configuration: {exc}",
+                "last_output_at": None,
+            }
+        return supervisor.status()
+
+    return _run("sync_status", op)
+
+
+# --- MCP registrations: navigate -----------------------------------------------------
+
+
+@mcp.tool(
+    name="list_directory",
+    description=f"""List the files and folders in one vault folder.
+
+## Parameters
+• path: Folder to list (`""` = vault root)
+• depth: Levels to descend (1 = direct children only; capped at {MAX_LIST_DEPTH})
+
+## Returns
+• path, depth (effective)
+• entries: `[{{path, name, type: "file"|"directory", size, modified, children?}}]`,
+  folders first; `children` is present for folders when depth > 1
+
+{_PATHS_NOTE}
+A listing over {MAX_LIST_ENTRIES} entries fails with `too_large`: use a smaller depth.
+
+## Use Cases
+• Browse a folder before reading or creating notes
+• Check whether a path exists and whether it is a file or folder
+
+## Related Tools
+• `get_vault_tree` for a compact overview of the whole vault
+• `search_notes` to find notes by name, alias, content or tag
+
+{_ERRORS_NOTE}""",
+    title="List Directory",
+    annotations={
+        "title": "List Directory",
+        "readOnlyHint": True,
+        "idempotentHint": True,
+        "openWorldHint": False,
+    },
+)
+def list_directory_tool(path: str = "", depth: int = 1) -> dict[str, Any]:
+    """MCP tool wrapper for list_directory."""
+    return list_directory(path, depth)
+
+
+@mcp.tool(
+    name="get_vault_tree",
+    description=f"""Compact text tree of the whole vault (folders and files).
+
+## Parameters
+• depth: Levels to show (default 3, capped at {MAX_LIST_DEPTH})
+
+## Returns
+• tree: One line per entry, indented two spaces per level. Folders end in `/`;
+  folders deeper than `depth` end in `/ …` (expand them with `list_directory`)
+• directories, files: Counts of the entries shown
+• depth (effective)
+
+Dot-folders (`.obsidian`, `.trash`) are not shown. Over {MAX_LIST_ENTRIES} entries
+fails with `too_large`: use a smaller depth or `list_directory` on a sub-folder.
+
+## Use Cases
+• Orient yourself in an unfamiliar vault
+• Find where a kind of note is filed before creating one
+
+## Related Tools
+• `list_directory` for sizes, timestamps and a single folder
+• `search_notes` to find a specific note
+
+{_ERRORS_NOTE}""",
+    title="Vault Tree",
+    annotations={
+        "title": "Vault Tree",
+        "readOnlyHint": True,
+        "idempotentHint": True,
+        "openWorldHint": False,
+    },
+)
+def get_vault_tree_tool(depth: int = 3) -> dict[str, Any]:
+    """MCP tool wrapper for get_vault_tree."""
+    return get_vault_tree(depth)
+
+
+@mcp.tool(
+    name="search_notes",
+    description=f"""Case-insensitive substring search over the vault.
+
+## Parameters
+• query: Text to look for (must not be empty)
+• scope: `"name"` (file path or frontmatter alias), `"content"` (note text, one hit
+  per matching line), `"tag"` (frontmatter and inline tags, without `#`)
+• limit: Maximum results (default 50, capped at {MAX_SEARCH_LIMIT})
+
+## Returns
+• results: name: `[{{path, match: "path"|"alias", alias?}}]`;
+  content: `[{{path, line, snippet}}]`; tag: `[{{path, tag}}]`
+• count, limit (effective), limit_reached (true: there may be more; narrow the query)
+
+Content search covers Markdown notes up to the server's size cap.
+
+## Use Cases
+• Find a note by (part of) its title or alias
+• Find where a phrase is mentioned, with line numbers for `read_note` ranges
+• Find notes carrying a tag
+
+## Related Tools
+• `read_note` to open a result (use `line` for a range around a content hit)
+• `list_tags` for every tag in the vault
+
+{_ERRORS_NOTE}""",
+    title="Search Notes",
+    annotations={
+        "title": "Search Notes",
+        "readOnlyHint": True,
+        "idempotentHint": True,
+        "openWorldHint": False,
+    },
+)
+def search_notes_tool(
+    query: str, scope: SearchScope = "name", limit: int = 50
+) -> dict[str, Any]:
+    """MCP tool wrapper for search_notes."""
+    return search_notes(query, scope, limit)
+
+
+@mcp.tool(
+    name="get_note_metadata",
+    description=f"""Structure and file facts of one note, without its full text.
+
+## Parameters
+• path: Note path (the `.md` extension may be omitted)
+
+## Returns
+• path (canonical), frontmatter (YAML as JSON), aliases, tags
+• headings: `[{{level, text, line}}]`, handy for reading one section of a long note
+• outgoing_count, backlink_count, content_indexed
+• size (bytes), modified (ISO 8601), sha256 and line_count of the whole file
+  (null for files that are not UTF-8 text or are over the size cap)
+
+{_PATHS_NOTE}
+
+## Use Cases
+• Check a long note's size and headings before reading a line range
+• Get `sha256` for an edit without reading the content
+
+## Related Tools
+• `read_note` for the text
+• `get_outgoing_links` / `get_backlinks` for the links themselves
+
+{_ERRORS_NOTE}""",
+    title="Note Metadata",
+    annotations={
+        "title": "Note Metadata",
+        "readOnlyHint": True,
+        "idempotentHint": True,
+        "openWorldHint": False,
+    },
+)
+def get_note_metadata_tool(path: str) -> dict[str, Any]:
+    """MCP tool wrapper for get_note_metadata."""
+    return get_note_metadata(path)
+
+
+# --- MCP registrations: graph --------------------------------------------------------
+
+
+@mcp.tool(
+    name="get_outgoing_links",
+    description=f"""Every link written in a note, resolved the way Obsidian resolves it.
+
+## Parameters
+• path: Note path (the `.md` extension may be omitted)
+
+## Returns
+• links: `[{{target, link, raw, heading, block, alias, embed, kind, line,
+  resolved}}]`. `target` is the vault path the link points to (null when it is
+  unresolved or external); `kind` is `"wikilink"`, `"markdown"` or `"external"`
+• path, count
+
+## Use Cases
+• Follow a note's references
+• Find broken (unresolved) links in a note
+
+## Related Tools
+• `get_backlinks` for links pointing to a note
+• `get_graph_neighborhood` for several hops at once
+
+{_ERRORS_NOTE}""",
+    title="Outgoing Links",
+    annotations={
+        "title": "Outgoing Links",
+        "readOnlyHint": True,
+        "idempotentHint": True,
+        "openWorldHint": False,
+    },
+)
+def get_outgoing_links_tool(path: str) -> dict[str, Any]:
+    """MCP tool wrapper for get_outgoing_links."""
+    return get_outgoing_links(path)
+
+
+@mcp.tool(
+    name="get_backlinks",
+    description=f"""Notes that link to a note (Obsidian's backlinks pane).
+
+## Parameters
+• path: Note or file path (the `.md` extension may be omitted)
+
+## Returns
+• backlinks: `[{{source, line, raw, context}}]`, one per link occurrence;
+  `context` is the linking line's text
+• path, count
+
+Deleted notes (moved to `.trash`) no longer count as sources.
+
+## Use Cases
+• See where a note is referenced before renaming, merging or deleting it
+• Gather context about a topic from the notes that cite it
+
+## Related Tools
+• `get_outgoing_links` for the other direction
+• `move_path` repairs these links automatically on rename
+
+{_ERRORS_NOTE}""",
+    title="Backlinks",
+    annotations={
+        "title": "Backlinks",
+        "readOnlyHint": True,
+        "idempotentHint": True,
+        "openWorldHint": False,
+    },
+)
+def get_backlinks_tool(path: str) -> dict[str, Any]:
+    """MCP tool wrapper for get_backlinks."""
+    return get_backlinks(path)
+
+
+@mcp.tool(
+    name="get_graph_neighborhood",
+    description=f"""Local link graph around a note, following links in both directions.
+
+## Parameters
+• path: Center note (the `.md` extension may be omitted)
+• depth: Hops from the center (default 1, capped at {MAX_GRAPH_DEPTH})
+• limit: Maximum nodes (default 200, capped at {MAX_NEIGHBORHOOD_LIMIT})
+
+## Returns
+• root, depth (effective)
+• nodes: `[{{path, distance, via, direction: "out"|"in"|"both"}}]`
+  (`via` is the node it was reached from; root has nulls)
+• edges: `[{{source, target}}]` link edges among the returned nodes
+• truncated: true when `limit` cut the walk short
+
+## Use Cases
+• Explore related notes around a topic
+• Find clusters and hub notes
+
+## Related Tools
+• `get_outgoing_links` / `get_backlinks` for per-link detail (lines, context)
+
+{_ERRORS_NOTE}""",
+    title="Graph Neighborhood",
+    annotations={
+        "title": "Graph Neighborhood",
+        "readOnlyHint": True,
+        "idempotentHint": True,
+        "openWorldHint": False,
+    },
+)
+def get_graph_neighborhood_tool(
+    path: str, depth: int = 1, limit: int = 200
+) -> dict[str, Any]:
+    """MCP tool wrapper for get_graph_neighborhood."""
+    return get_graph_neighborhood(path, depth, limit)
+
+
+@mcp.tool(
+    name="list_tags",
+    description=f"""Every tag in the vault with the number of notes carrying it.
+
+## Returns
+• tags: `[{{tag, count}}]`, sorted; frontmatter and inline tags, without `#`;
+  nested tags (`project/alpha`) are listed as written
+• count: Number of distinct tags
+
+## Use Cases
+• Learn the vault's tagging scheme before tagging a new note
+• Pick a tag to search with `search_notes(scope="tag")`
+
+## Related Tools
+• `search_notes` with `scope="tag"` for the notes carrying a tag
+
+{_ERRORS_NOTE}""",
+    title="List Tags",
+    annotations={
+        "title": "List Tags",
+        "readOnlyHint": True,
+        "idempotentHint": True,
+        "openWorldHint": False,
+    },
+)
+def list_tags_tool() -> dict[str, Any]:
+    """MCP tool wrapper for list_tags."""
+    return list_tags()
+
+
+# --- MCP registrations: read ---------------------------------------------------------
+
+
+@mcp.tool(
+    name="read_note",
+    description=f"""Read a note, whole or a line range.
+
+## Parameters
+• path: Exact file path including the extension, e.g. `Projects/Plan.md`
+• start_line, end_line: Optional 1-based inclusive range. Omit both for the whole
+  file; omit `end_line` to read to the end. `end_line` past the end is clamped.
+• line_numbers: Prefix each returned line with `"<n>| "` so you can target
+  `replace_lines` / `insert_lines`
+
+## Returns
+• content: The text (exact bytes as UTF-8, line endings preserved)
+• start_line, end_line: The range returned
+• sha256, line_count: Always of the **whole file**, even for a range; pass
+  `sha256` as `expected_sha256` to the edit tools
+• size, modified: Whole-file reads only
+• path, line_numbers
+
+Long notes: call `get_note_metadata` first (line_count and headings with line
+numbers), then read ranges instead of the whole file.
+
+{_PATHS_NOTE}
+
+{_EDIT_PROTOCOL}
+
+## Related Tools
+• `replace_lines`, `insert_lines`, `update_note` to edit
+• `get_note_metadata` for headings and size without the text
+
+{_ERRORS_NOTE}""",
+    title="Read Note",
+    annotations={
+        "title": "Read Note",
+        "readOnlyHint": True,
+        "idempotentHint": True,
+        "openWorldHint": False,
+    },
+)
+def read_note_tool(
+    path: str,
+    start_line: int | None = None,
+    end_line: int | None = None,
+    line_numbers: bool = False,
+) -> dict[str, Any]:
+    """MCP tool wrapper for read_note."""
+    return read_note(path, start_line, end_line, line_numbers)
+
+
+# --- MCP registrations: write --------------------------------------------------------
+
+_WRITE_RESULT = (
+    """• path, sha256 (new; use for the next edit), line_count, size, modified"""
+)
+
+
+@mcp.tool(
+    name="create_note",
+    description=f"""Create a new note (missing parent folders are created).
+
+## Parameters
+• path: New file path including the extension, e.g. `Inbox/Idea.md`
+• content: Full text of the note
+• overwrite: Replace the file if it exists (default false: fails with
+  `already_exists`). Prefer `update_note` with `expected_sha256` to change an
+  existing note; `overwrite` discards it without a conflict check.
+
+## Returns
+{_WRITE_RESULT}
+• created: false when an existing file was overwritten
+
+{_PATHS_NOTE}
+
+## Related Tools
+• `update_note` / `replace_lines` / `insert_lines` to change existing notes
+• `create_directory` for an empty folder
+
+{_ERRORS_NOTE}""",
+    title="Create Note",
+    annotations={
+        "title": "Create Note",
+        "readOnlyHint": False,
+        "destructiveHint": True,
+        "idempotentHint": True,
+        "openWorldHint": False,
+    },
+)
+def create_note_tool(
+    path: str, content: str, overwrite: bool = False
+) -> dict[str, Any]:
+    """MCP tool wrapper for create_note."""
+    return create_note(path, content, overwrite)
+
+
+@mcp.tool(
+    name="update_note",
+    description=f"""Replace the whole text of an existing note.
+
+## Parameters
+• path: Existing file path including the extension
+• content: The complete new text
+• expected_sha256: `sha256` from your last read or edit; strongly recommended.
+  When it no longer matches the file, nothing is written and the error is
+  `conflict`
+
+## Returns
+{_WRITE_RESULT}
+
+For small changes to a long note prefer `replace_lines` / `insert_lines`.
+
+{_EDIT_PROTOCOL}
+
+## Related Tools
+• `read_note` to get the text and `sha256`
+• `create_note` for a new note
+
+{_ERRORS_NOTE}""",
+    title="Update Note",
+    annotations={
+        "title": "Update Note",
+        "readOnlyHint": False,
+        "destructiveHint": True,
+        "idempotentHint": True,
+        "openWorldHint": False,
+    },
+)
+def update_note_tool(
+    path: str, content: str, expected_sha256: str | None = None
+) -> dict[str, Any]:
+    """MCP tool wrapper for update_note."""
+    return update_note(path, content, expected_sha256)
+
+
+@mcp.tool(
+    name="replace_lines",
+    description=f"""Replace lines `start_line`..`end_line` (1-based, inclusive) of a note.
+
+## Parameters
+• path: Existing file path including the extension
+• start_line, end_line: Range to replace; `1 <= start_line <= end_line <= line_count`
+• content: Replacement text, any number of lines. Empty `""` deletes the range.
+  Line endings follow the file's; no two lines are ever joined
+• expected_sha256: `sha256` from your last read or edit; strongly recommended
+
+## Returns
+{_WRITE_RESULT}
+• start_line, end_line: Where the new content now sits (end < start when the
+  range was deleted)
+
+{_EDIT_PROTOCOL}
+
+## Related Tools
+• `insert_lines` to add lines without replacing any
+• `update_note` to rewrite the whole note
+
+{_ERRORS_NOTE}""",
+    title="Replace Lines",
+    annotations={
+        "title": "Replace Lines",
+        "readOnlyHint": False,
+        "destructiveHint": True,
+        "idempotentHint": False,
+        "openWorldHint": False,
+    },
+)
+def replace_lines_tool(
+    path: str,
+    start_line: int,
+    end_line: int,
+    content: str,
+    expected_sha256: str | None = None,
+) -> dict[str, Any]:
+    """MCP tool wrapper for replace_lines."""
+    return replace_lines(path, start_line, end_line, content, expected_sha256)
+
+
+@mcp.tool(
+    name="insert_lines",
+    description=f"""Insert lines into a note before line `before_line` (1-based).
+
+## Parameters
+• path: Existing file path including the extension
+• before_line: The new lines go before this line; `1` prepends and
+  `line_count + 1` appends to the end of the note
+• content: Text to insert (one or more lines)
+• expected_sha256: `sha256` from your last read or edit; strongly recommended
+
+## Returns
+{_WRITE_RESULT}
+• start_line, end_line: Where the inserted lines now sit
+
+{_EDIT_PROTOCOL}
+
+## Related Tools
+• `replace_lines` to change or delete existing lines
+
+{_ERRORS_NOTE}""",
+    title="Insert Lines",
+    annotations={
+        "title": "Insert Lines",
+        "readOnlyHint": False,
+        "destructiveHint": False,
+        "idempotentHint": False,
+        "openWorldHint": False,
+    },
+)
+def insert_lines_tool(
+    path: str, before_line: int, content: str, expected_sha256: str | None = None
+) -> dict[str, Any]:
+    """MCP tool wrapper for insert_lines."""
+    return insert_lines(path, before_line, content, expected_sha256)
+
+
+# --- MCP registrations: filesystem ---------------------------------------------------
+
+
+@mcp.tool(
+    name="create_directory",
+    description=f"""Create a folder (and any missing parents).
+
+## Parameters
+• path: Folder path, e.g. `Projects/2026`
+
+## Returns
+• path
+• created: false when the folder already existed (not an error)
+
+{_PATHS_NOTE}
+
+## Related Tools
+• `create_note` creates parent folders by itself
+• `move_path` to rename or move a folder
+
+{_ERRORS_NOTE}""",
+    title="Create Directory",
+    annotations={
+        "title": "Create Directory",
+        "readOnlyHint": False,
+        "destructiveHint": False,
+        "idempotentHint": True,
+        "openWorldHint": False,
+    },
+)
+def create_directory_tool(path: str) -> dict[str, Any]:
+    """MCP tool wrapper for create_directory."""
+    return create_directory(path)
+
+
+@mcp.tool(
+    name="move_path",
+    description=f"""Move or rename a note, file or folder, repairing links to it.
+
+## Parameters
+• source: Existing path (file or folder)
+• destination: The full new path, not a folder to move into: to move
+  `Inbox/Idea.md` into `Projects`, pass `Projects/Idea.md`. Must not exist;
+  missing parent folders are created
+• update_links: Rewrite links in other notes (and relative links inside moved
+  notes) so they keep pointing at the moved items, as Obsidian does (default true)
+
+## Returns
+• path (new), previous_path, type: `"file"` | `"directory"`
+• links_updated: Paths (after the move) of notes whose links were rewritten
+• links_skipped: `[{{path, reason}}]` notes that could not be rewritten, usually
+  because Obsidian Sync changed them meanwhile; fix those links by hand
+  (`get_outgoing_links` shows unresolved links). A skipped rewrite never undoes
+  the move.
+
+If the move itself fails nothing is moved and no link is rewritten.
+
+{_PATHS_NOTE}
+
+## Related Tools
+• `get_backlinks` to preview which notes link to the source
+• `delete_path` to remove instead
+
+{_ERRORS_NOTE}""",
+    title="Move / Rename",
+    annotations={
+        "title": "Move / Rename",
+        "readOnlyHint": False,
+        "destructiveHint": True,
+        "idempotentHint": True,
+        "openWorldHint": False,
+    },
+)
+def move_path_tool(
+    source: str, destination: str, update_links: bool = True
+) -> dict[str, Any]:
+    """MCP tool wrapper for move_path."""
+    return move_path(source, destination, update_links)
+
+
+@mcp.tool(
+    name="delete_path",
+    description=f"""Delete a note, file or folder by moving it to the vault's `.trash`.
+
+## Parameters
+• path: File or folder to delete
+
+## Returns
+• path, type: `"file"` | `"directory"`
+• trash_path: Where it went, e.g. `.trash/Projects/Old.md` (a number is appended
+  if that name is taken)
+
+The delete is soft and recoverable: restore it from `.trash` in Obsidian (this
+server cannot read `.trash`). Links to a deleted note are left as they are and
+become unresolved.
+
+{_PATHS_NOTE}
+
+## Related Tools
+• `get_backlinks` to see which notes will have broken links
+• `move_path` to archive instead of delete
+
+{_ERRORS_NOTE}""",
+    title="Delete (to Trash)",
+    annotations={
+        "title": "Delete (to Trash)",
+        "readOnlyHint": False,
+        "destructiveHint": True,
+        "idempotentHint": True,
+        "openWorldHint": False,
+    },
+)
+def delete_path_tool(path: str) -> dict[str, Any]:
+    """MCP tool wrapper for delete_path."""
+    return delete_path(path)
+
+
+# --- MCP registrations: sync ---------------------------------------------------------
+
+
+@mcp.tool(
+    name="sync_status",
+    description=f"""State of the Obsidian Sync background process (`ob sync --continuous`).
+
+## Returns
+• state: `disabled` | `starting` | `bootstrapping` | `running` | `backoff` |
+  `failed` | `stopped`
+• pid, restarts, last_exit_code, last_started, last_output_at
+• last_error: Redacted reason for the last failure (null if none)
+
+Edits are written to the vault immediately and uploaded by the sync process when
+it is `running`; in other states they are uploaded once it recovers.
+
+## Use Cases
+• Check that edits will reach the user's other devices
+• Explain why a note edited elsewhere has not arrived yet
+
+{_ERRORS_NOTE}""",
+    title="Sync Status",
+    annotations={
+        "title": "Sync Status",
+        "readOnlyHint": True,
+        "idempotentHint": True,
+        "openWorldHint": False,
+    },
+)
+def sync_status_tool() -> dict[str, Any]:
+    """MCP tool wrapper for sync_status."""
+    return sync_status()
 
 
 if __name__ == "__main__":
