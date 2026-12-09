@@ -47,7 +47,7 @@ Run locally without sync: `VAULT_PATH=... OBSIDIAN_SYNC_ENABLED=false MCP_API_KE
 - **Annotations**: every tool sets `readOnlyHint`, `idempotentHint`, `openWorldHint: false`, and for writers `destructiveHint`. `test_every_tool_is_registered_with_annotations` pins them; update it when adding a tool.
 - **Threading**: tools are plain `def`, so FastMCP runs them in its threadpool. Never make a vault tool `async` without moving the I/O to a thread.
 - **Services** come from `get_vault()`, `get_link_index()`, `get_sync_supervisor()`; never construct them in tools. Tests call `server.reset_services()` around each test.
-- **Paths** are vault-relative POSIX strings; `Vault` validates them. `LinkIndex` is lenient (`.md` optional, case-insensitive lookup) and read-only.
+- **Paths** are vault-relative POSIX strings; `Vault` validates them and maps each existing component to its on-disk name (exact name first, else the one NFC-equal entry; several -> `invalid_path`), so a `Vault` result's `path` can differ in Unicode form from the caller's. `LinkIndex` is lenient (`.md` optional, case-insensitive lookup) and read-only; it never whitespace-trims a caller's path, and move planning uses the source's on-disk spelling and refuses an ambiguous one.
 - **Writes** go through `Vault` only (dot-prefixed temp file + rename). Never write vault files any other way: `ob` uploads whatever it sees.
 - **Tests**: TDD, `pytest.mark.parametrize` for variations, `tmp_path` vaults with `VAULT_PATH` set via `monkeypatch`. Test the wiring in `test_tools.py`; vault/link semantics belong in `test_vault.py`/`test_links.py`.
 - **Secrets**: never log or return credentials, the API key or its hash; `sync.py` redacts `ob` output.
@@ -57,7 +57,7 @@ Run locally without sync: `VAULT_PATH=... OBSIDIAN_SYNC_ENABLED=false MCP_API_KE
 1. **Single-file pytest runs fail the coverage floor** (`--cov` and `fail_under = 80` come from `pyproject.toml`). Run the full suite, or add `--no-cov` for a quick focused run.
 2. **`move_path` ordering**: link rewrites are planned with `LinkIndex.plan_link_updates_with_hashes` *before* `Vault.move`, then written with `expected_sha256` set to the planning-time hash, so a note that sync changed in between is skipped (`links_skipped`), not clobbered. Plan keys are post-move paths.
 3. **Dot paths are invisible**: `.obsidian`, `.trash` and the vault's temp files are refused by `Vault` and skipped by `LinkIndex`; `ob` ignores them too. `delete_path` is the only writer into `.trash`.
-4. **`LinkIndex` rescans on every query** by `(mtime_ns, size)`; there is no watcher and no cache to invalidate.
+4. **`LinkIndex` rescans on every query** by `(mtime_ns, size)`; there is no watcher and no cache to invalidate. The scan is fd-relative (`O_DIRECTORY|O_NOFOLLOW` per component, like `Vault`) and skips symlinks.
 5. **`MD5_SALT` is a misnomer**: the auth hash is SHA-256 (`server_remote.compute_api_key_hash`, `scripts/verify_auth.py`).
 6. **`ob sync` needs `better-sqlite3`'s native addon**, whose install script `.npmrc` disables. Do not re-enable scripts globally.
 7. **npm**: no `npx`; `.npmrc` enforces a release-age cooldown and `ignore-scripts`. Never override them.

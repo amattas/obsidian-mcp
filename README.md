@@ -17,7 +17,7 @@ The container image and the Helm chart (GKE, 5Gi RWO volume at `/data`, single r
 
 ## Available MCP Tools
 
-Every tool returns a JSON object with `"ok": true` plus its payload, or `"ok": false` with `"error": {"code", "message", ...}`. Tools never raise. All tools are annotated `openWorldHint: false`.
+Every tool returns a JSON object with `"ok": true` plus its payload, or `"ok": false` with `"error": {"code", "message", ...}`; a tool body never raises. Arguments that do not match the tool's input schema (for example `scope="bogus"` or `start_line="x"`) are rejected by FastMCP's validation before the tool runs, so they come back as an MCP error result (`isError: true`) instead of this envelope. All tools are annotated `openWorldHint: false`.
 
 | Tool | Purpose | Annotations |
 |---|---|---|
@@ -54,6 +54,10 @@ Lines are 1-based and ranges inclusive. For long notes, call `get_note_metadata`
 
 `invalid_path`, `invalid_range`, `invalid_argument`, `not_found`, `already_exists`, `conflict`, `too_large`, `not_text`, `not_a_directory`, `is_a_directory`, `internal_error`. Unexpected failures are logged with a traceback and returned as `internal_error` with a generic message; no server paths or exception text reach the client. Listings over 10,000 entries fail with `too_large`; use a smaller depth or list one folder at a time.
 
+### Unicode in paths
+
+A file or folder synced from macOS can have a name in Unicode NFD form while the client sends NFC (or the reverse); on Linux these are different names. Each path component is matched exactly first; if no entry has that exact name, the one entry with the same NFC form is used, and results report the name as it is on disk. If several entries match that way, the call fails with `invalid_path`. New files and folders are created with the name as given.
+
 ### Move and link repair
 
 `move_path` plans the link rewrites before moving, performs the move, then writes each rewrite only if that note still has the content the plan was computed from (the sync process can change files at any time). Notes that changed are returned in `links_skipped` with a reason; the move itself is never rolled back for that. If the move fails, nothing is rewritten.
@@ -69,7 +73,8 @@ https://your-domain.com/app/{MCP_API_KEY}/{HASH}/mcp
 `HASH` is the hex **SHA-256** of `MD5_SALT + MCP_API_KEY` (or of the key alone when no salt is set). The variable is called `MD5_SALT` for compatibility with the sibling servers; no MD5 is involved.
 
 - `/app/health` is public and returns only status, version, whether services are initialized, and the sync state.
-- Any other path under `/app/` is answered with an empty 404 after a 30-second delay (anti-brute-force). Failed attempts are logged with the source IP, never with the path.
+- Any other path under `/app/` that does not start with the correct `/app/{MCP_API_KEY}/{HASH}/` prefix (wrong key or hash, missing parts, the bare prefix without a trailing path) is answered with an empty 404 after a 30-second delay (anti-brute-force). This happens before, and independently of, vault initialization, so a wrong guess looks the same whether or not the vault is available. Failed attempts are logged with the source IP, never with the path.
+- A request with the correct prefix but an unknown subpath (anything other than `.../mcp`) gets a plain 404 without the delay. Only requests with the correct prefix initialize the vault services, and only they can get a 503 when that initialization fails.
 - The key may contain only letters, digits, `-` and `_`. Generate one with `openssl rand -hex 32`.
 - Without `MCP_API_KEY` the server runs unauthenticated at `/mcp`. Use that only on a trusted local machine.
 
@@ -122,7 +127,7 @@ When the HTTP server starts, a supervisor runs in the background (the server is 
    - If either is missing: `ob login --email ... [--mfa <code>]` with the password on stdin, then (if not linked) `ob sync-setup --vault $OBSIDIAN_VAULT --path $VAULT_PATH --device-name ...` with the vault password on stdin. Passwords never go on the command line; only the email and the 30-second TOTP code do.
 2. **Run** `ob sync --path $VAULT_PATH --continuous` as a child in its own process group, with an allow-listed environment (no `OBSIDIAN_*`, `MCP_*` or cloud credentials).
 3. **Supervise**: transient failures back off from 2 s to 5 min; credential or configuration failures (bad password, missing vault, expired subscription, missing native addon) go to `failed` and back off from 15 min to 6 h. A rejected token triggers one fresh login. All `ob` output is redacted before it is logged.
-4. **Stop** on shutdown: SIGTERM to the group, SIGKILL after 20 s.
+4. **Stop** on shutdown: SIGTERM to the group, SIGKILL after 20 s. With uvicorn's 10 s graceful shutdown in front, a shutdown can take about 37 s, so give the pod a `terminationGracePeriodSeconds` of at least 40, and run the server under an init process (`tini`, `docker run --init`) so the killed `ob` processes are reaped (see DECISIONS.md 8 and 9).
 
 `sync_status()` and `/app/health` report the state: `disabled`, `starting`, `bootstrapping`, `running`, `backoff`, `failed` or `stopped`.
 

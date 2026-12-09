@@ -14,6 +14,8 @@ import httpx2
 import pytest
 from fastapi import FastAPI
 from starlette.testclient import TestClient
+from uvicorn.logging import TRACE_LOG_LEVEL, AccessFormatter, DefaultFormatter
+from uvicorn.middleware.message_logger import MessageLoggerMiddleware
 
 from src import server, server_remote
 from src.services.sync import SyncState
@@ -152,18 +154,30 @@ def test_url_from_verify_auth_reaches_mcp_endpoint(salt: str) -> None:
         (f"/app/{KEY}/{HASH}/unknown", False),
     ],
 )
+@pytest.mark.parametrize("init_fails", [False, True])
 def test_unknown_paths_404_without_leaking_secrets(
-    monkeypatch: pytest.MonkeyPatch, path: str, tarpitted: bool
+    monkeypatch: pytest.MonkeyPatch, path: str, tarpitted: bool, init_fails: bool
 ) -> None:
     delay = 0.2
     monkeypatch.setattr(server_remote, "TARPIT_SECONDS", delay)
+    init_calls: list[int] = []
+
+    def initialize() -> None:
+        init_calls.append(1)
+        if init_fails:
+            raise RuntimeError("vault unavailable")
+
+    monkeypatch.setattr(server, "initialize_services", initialize)
+    # Only a request carrying the right key and hash reaches the services.
+    authenticated = path.startswith(f"/app/{KEY}/{HASH}/")
     with running() as client:
         started = time.monotonic()
         response = client.post(path, json=INITIALIZE, headers=MCP_HEADERS)
         elapsed = time.monotonic() - started
-    assert response.status_code == 404
+    assert response.status_code == (503 if authenticated and init_fails else 404)
     assert_no_secrets(response)
     assert (elapsed >= delay) is tarpitted
+    assert bool(init_calls) is authenticated
     if tarpitted:
         assert response.content == b""
 
@@ -336,12 +350,18 @@ def test_lifespan_starts_and_stops_supervisor() -> None:
 
 def test_key_and_hash_never_logged(caplog: pytest.LogCaptureFixture) -> None:
     caplog.set_level(logging.INFO)
-    with running() as client:
+    caplog.set_level(TRACE_LOG_LEVEL, logger="uvicorn.asgi")  # --log-level trace
+    supervisor = FakeSupervisor()
+    app = server_remote.create_app(KEY, SALT, supervisor_factory=lambda: supervisor)
+    # uvicorn wraps the app in this middleware at --log-level trace; it logs the scope
+    traced = MessageLoggerMiddleware(app)  # type: ignore[arg-type]
+    with TestClient(traced, raise_server_exceptions=False) as client:
         client.post(MCP_PATH, json=INITIALIZE, headers=MCP_HEADERS)
         client.post(f"/app/{KEY}/{'0' * 64}/mcp")  # right key, wrong hash
         client.post(f"/app/{KEY}/{HASH}")
         client.get("/app/health")
-        # uvicorn's access logger (enabled by default under the uvicorn CLI)
+        # uvicorn's access logger (enabled by default under the uvicorn CLI), called
+        # exactly as uvicorn's HTTP protocols call it
         logging.getLogger("uvicorn.access").info(
             '%s - "%s %s HTTP/%s" %d', "10.0.0.1:1", "POST", MCP_PATH, "1.1", 200
         )
@@ -349,12 +369,23 @@ def test_key_and_hash_never_logged(caplog: pytest.LogCaptureFixture) -> None:
             raise RuntimeError(f"failed on {MCP_PATH}")
         except RuntimeError:
             logging.getLogger("uvicorn.error").exception("Exception in ASGI app")
-    formatter = logging.Formatter()
-    server_side = [
-        formatter.format(r) for r in caplog.records if not r.name.startswith("httpx")
+        error_log = logging.getLogger("uvicorn.error")
+        error_log.warning("%(path)s", {"path": MCP_PATH})  # mapping args
+        error_log.warning("%s%s", KEY[:4], KEY[4:])  # split across args: flattened
+    # uvicorn's own formatters (LOGGING_CONFIG); AccessFormatter unpacks record.args
+    access = AccessFormatter('%(client_addr)s - "%(request_line)s" %(status_code)s')
+    default = DefaultFormatter("%(levelprefix)s %(message)s", use_colors=False)
+    server_side: dict[str, list[str]] = {}
+    for record in caplog.records:
+        if not record.name.startswith("httpx"):
+            formatter = access if record.name == "uvicorn.access" else default
+            server_side.setdefault(record.name, []).append(formatter.format(record))
+    # the capture is live for every uvicorn logger that can carry the path
+    assert {"uvicorn.access", "uvicorn.asgi", "uvicorn.error"} <= server_side.keys()
+    assert server_side["uvicorn.access"] == [
+        '10.0.0.1:1 - "POST /app/[REDACTED]/[REDACTED]/mcp HTTP/1.1" 200 OK'
     ]
-    assert server_side  # the capture is live
-    for message in server_side:
+    for message in [m for messages in server_side.values() for m in messages]:
         assert KEY not in message
         assert HASH[:8] not in message
 

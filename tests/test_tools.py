@@ -14,6 +14,7 @@ import pytest
 
 from src import server
 from src.services import vault as vault_module
+from src.services.links import NoteNotFoundError
 
 
 def sha(text: str) -> str:
@@ -296,12 +297,55 @@ def test_move_skips_note_changed_after_planning(root, monkeypatch):
     assert (root / "Done/plan.md").exists()
 
 
-def test_failed_move_rewrites_nothing(root):
-    write(root, {**MOVE_FILES, "Done/plan.md": "taken\n"})
+def _destination_taken(root: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    write(root, {"Done/plan.md": "taken\n"})
+
+
+def _source_not_indexed(root: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    def unindexed(*_: str) -> None:
+        raise NoteNotFoundError("not in vault index")
+
+    index = server.get_link_index()
+    monkeypatch.setattr(index, "plan_link_updates_with_hashes", unindexed)
+
+
+@pytest.mark.parametrize(
+    ("setup", "code"),
+    [
+        pytest.param(_destination_taken, "already_exists", id="destination-taken"),
+        # Only a folder with nothing indexed under it may skip link repair; a file
+        # the index cannot find must not be moved with its links left dangling.
+        pytest.param(_source_not_indexed, "not_found", id="file-not-indexed"),
+    ],
+)
+def test_failed_move_rewrites_nothing(root, monkeypatch, setup, code):
+    write(root, MOVE_FILES)
+    setup(root, monkeypatch)
     result = server.move_path("Projects/plan.md", "Done/plan.md")
-    assert result["error"]["code"] == "already_exists"
+    assert result["error"]["code"] == code
     assert (root / "index.md").read_text() == MOVE_FILES["index.md"]
     assert (root / "Projects/plan.md").exists()
+
+
+@pytest.mark.parametrize(
+    ("on_disk", "spelled", "link"),
+    [
+        pytest.param("note.md", "NOTE.md", "[[note]]", id="case"),
+        pytest.param("café.md", "café.md", "[[café]]", id="nfd-on-disk"),
+    ],
+)
+def test_move_repairs_links_to_a_source_spelled_differently(
+    root, on_disk, spelled, link
+):
+    write(root, {on_disk: "x\n", "a.md": f"{link}\n"})
+    try:  # runtime probe: APFS (or Vault) resolves this spelling to the file
+        server.get_vault().stat(spelled)
+    except vault_module.VaultError:
+        pytest.skip("the filesystem does not resolve this spelling to the file")
+    result = server.move_path(spelled, "renamed.md")
+    assert result["ok"] is True
+    assert result["links_updated"] == ["a.md"]
+    assert (root / "a.md").read_text() == "[[renamed]]\n"
 
 
 def test_move_empty_directory(root):

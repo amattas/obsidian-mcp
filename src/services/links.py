@@ -3,18 +3,30 @@
 The index is read-only over the vault directory. Another process (headless sync)
 may modify files at any time, so every query rescans the tree by
 ``(mtime_ns, size)`` and reparses only what changed.
+
+Confinement: the scan never resolves a path string. It opens the vault root once
+and descends with ``openat(O_DIRECTORY | O_NOFOLLOW)`` from the parent directory
+fd, lists each directory through its fd, and reads each note with
+``openat(O_NOFOLLOW)`` relative to the fd of the directory it was listed in. A
+directory or file replaced by a symlink at any point is skipped, never followed,
+so content from outside the vault cannot enter the index. As in ``vault.py``, a
+directory fd held while it is renamed follows the directory; ``ob`` does not
+move vault directories outside the vault.
 """
 
+import errno
 import hashlib
 import logging
 import os
 import posixpath
 import re
+import stat
 import threading
 import unicodedata
 from bisect import bisect_right
 from collections import deque
-from collections.abc import Callable, Iterable, Iterator
+from collections.abc import Callable, Generator, Iterable, Iterator
+from contextlib import closing
 from dataclasses import dataclass, field
 from datetime import date, datetime, time
 from pathlib import Path
@@ -39,6 +51,12 @@ _SNIPPET_MAX = 160
 # Characters left unencoded in markdown link destinations (encodeURI-like, minus
 # the parentheses, '#' and '?', which would change how the destination parses).
 _MD_SAFE = "/!$&'*+,;=:@"
+# Same open flags as vault.py: no symlink is followed at any opened component.
+_DIR_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+# O_NONBLOCK: a FIFO swapped in after listing must not hang the open.
+_READ_FLAGS = os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK
+# A symlink (or a non-directory) where a directory or file was listed.
+_REPLACED_ERRNOS = frozenset({errno.ELOOP, errno.EMLINK, errno.ENOTDIR})
 
 
 class NoteNotFoundError(LookupError):
@@ -447,9 +465,17 @@ class _Entry:
     note: ParsedNote
 
 
+def _slashes(path: str) -> str:
+    """Caller path to index form: '/' separators, no outer slashes.
+
+    Whitespace is significant: Vault accepts ' a.md', which is not 'a.md'.
+    """
+    return path.replace("\\", "/").strip("/")
+
+
 def _clean_path(path: str) -> str:
     """Normalise a caller-supplied vault-relative path; reject escapes and dot-paths."""
-    stripped = path.strip().replace("\\", "/").strip("/")
+    stripped = _slashes(path)
     norm = posixpath.normpath(stripped) if stripped else ""
     parts = norm.split("/")
     if (
@@ -460,6 +486,15 @@ def _clean_path(path: str) -> str:
     ):
         raise ValueError(f"invalid vault path: {path!r}")
     return norm
+
+
+def _nfc(path: str) -> str:
+    return unicodedata.normalize("NFC", path)
+
+
+def _folded(path: str) -> str:
+    # Matches Vault's lock key: one key for every spelling APFS treats as equal.
+    return unicodedata.normalize("NFC", path).casefold()
 
 
 def _jsonable(value: Any) -> Any:
@@ -504,7 +539,8 @@ class LinkIndex:
     """Incrementally refreshed link/tag index over a vault directory."""
 
     def __init__(self, root: Path, max_file_size: int = DEFAULT_MAX_FILE_SIZE) -> None:
-        self._root = Path(root)
+        # Resolved once, like Vault: the root itself is trusted configuration.
+        self._root = Path(os.path.realpath(root))
         self._max_file_size = max_file_size
         self._lock = threading.RLock()
         self._entries: dict[str, _Entry] = {}
@@ -522,75 +558,125 @@ class LinkIndex:
             if self._scan():
                 self._rebuild()
 
-    def _walk(self) -> Iterator[tuple[str, int, int]]:
-        stack: list[tuple[str, Path]] = [("", self._root)]
-        while stack:
-            prefix, directory = stack.pop()
-            try:
-                with os.scandir(directory) as it:
-                    entries = list(it)
-            except FileNotFoundError:
-                continue  # removed by sync between listing and scanning
-            except OSError as exc:
-                logger.warning("cannot scan %s: %s", directory, exc)
-                continue
-            for entry in entries:
-                if entry.name.startswith("."):
+    @staticmethod
+    def _list(fd: int, rel: str) -> list[os.DirEntry[str]]:
+        """Non-dot entries of the open directory ``fd``; [] if it cannot be read."""
+        try:
+            with os.scandir(fd) as it:
+                return [e for e in it if not e.name.startswith(".")]
+        except OSError as exc:
+            logger.warning("cannot list %s: %s", rel or "the vault root", exc.strerror)
+            return []
+
+    @staticmethod
+    def _open_dir(parent: int, name: str, rel: str) -> int | None:
+        """Open a listed subdirectory; None if it is gone or no longer a directory."""
+        try:
+            return os.open(name, _DIR_FLAGS, dir_fd=parent)
+        except FileNotFoundError:
+            return None
+        except OSError as exc:
+            if exc.errno in _REPLACED_ERRNOS:
+                logger.info("skipping %s: replaced since it was listed", rel)
+            else:
+                logger.warning("cannot open %s: %s", rel, exc.strerror)
+            return None
+
+    def _walk(self) -> Generator[tuple[int, str, str, os.stat_result]]:
+        """Yield ``(dir_fd, name, rel, lstat)`` for each regular file in the vault.
+
+        Fd-relative from the root fd, one ``O_DIRECTORY | O_NOFOLLOW`` open per
+        level, so no component is ever a followed symlink. ``dir_fd`` is the
+        directory the file was listed in; it is valid until the generator is
+        advanced. One fd per directory level is held open.
+        """
+        try:
+            root_fd = os.open(self._root, _DIR_FLAGS)
+        except OSError as exc:
+            if not isinstance(exc, FileNotFoundError):
+                logger.warning("cannot open the vault root: %s", exc.strerror)
+            return
+        stack = [(root_fd, "", self._list(root_fd, ""))]
+        try:
+            while stack:
+                fd, prefix, pending = stack[-1]
+                if not pending:
+                    stack.pop()
+                    os.close(fd)
                     continue
+                entry = pending.pop()
+                name = entry.name
+                rel = prefix + name
                 try:
-                    if entry.is_symlink():
-                        continue
+                    # d_type only: the O_NOFOLLOW open below is the actual check.
                     if entry.is_dir(follow_symlinks=False):
-                        stack.append((f"{prefix}{entry.name}/", Path(entry.path)))
+                        child = self._open_dir(fd, name, rel)
+                        if child is not None:
+                            stack.append((child, rel + "/", self._list(child, rel)))
                         continue
-                    if not entry.is_file(follow_symlinks=False):
-                        continue
-                    st = entry.stat(follow_symlinks=False)
+                    info = entry.stat(follow_symlinks=False)  # fstatat, no follow
                 except FileNotFoundError:
+                    continue  # removed by sync since the listing
+                except OSError as exc:
+                    logger.warning("cannot stat %s: %s", rel, exc.strerror)
                     continue
-                yield f"{prefix}{entry.name}", st.st_mtime_ns, st.st_size
+                if stat.S_ISREG(info.st_mode):  # not symlinks, FIFOs, sockets
+                    yield fd, name, rel, info
+        finally:
+            for fd, _, _ in stack:
+                os.close(fd)
 
     def _scan(self) -> bool:
-        seen: dict[str, tuple[int, int]] = {
-            rel: (mt, sz) for rel, mt, sz in self._walk()
-        }
+        seen: set[str] = set()
         changed = False
+        with closing(self._walk()) as files:
+            for dir_fd, name, rel, info in files:
+                seen.add(rel)
+                current = self._entries.get(rel)
+                if current and (current.mtime_ns, current.size) == (
+                    info.st_mtime_ns,
+                    info.st_size,
+                ):
+                    continue
+                loaded = self._load(dir_fd, name, rel, info.st_mtime_ns, info.st_size)
+                if loaded is None:
+                    self._entries.pop(rel, None)
+                else:
+                    self._entries[rel] = loaded
+                changed = True
         for rel in [r for r in self._entries if r not in seen]:
             del self._entries[rel]
             changed = True
-        for rel, (mtime_ns, size) in seen.items():
-            current = self._entries.get(rel)
-            if current and (current.mtime_ns, current.size) == (mtime_ns, size):
-                continue
-            loaded = self._load(rel, mtime_ns, size)
-            if loaded is None:
-                self._entries.pop(rel, None)
-            else:
-                self._entries[rel] = loaded
-            changed = True
         return changed
 
-    def _load(self, rel: str, mtime_ns: int, size: int) -> _Entry | None:
+    def _load(
+        self, dir_fd: int, name: str, rel: str, mtime_ns: int, size: int
+    ) -> _Entry | None:
+        """Index ``name`` in the open directory ``dir_fd``; None drops it."""
         name_only = _Entry(mtime_ns, size, None, _EMPTY_NOTE)
         if not rel.lower().endswith(".md") or size > self._max_file_size:
             return name_only
         try:
-            fd = os.open(self._root / rel, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+            fd = os.open(name, _READ_FLAGS, dir_fd=dir_fd)
         except FileNotFoundError:
             return None
         except OSError as exc:
-            logger.warning("cannot read %s: %s", rel, exc)
+            if exc.errno in _REPLACED_ERRNOS:
+                return None  # replaced by a symlink since it was listed
+            logger.warning("cannot read %s: %s", rel, exc.strerror)
             return name_only
         with os.fdopen(fd, "rb") as handle:
-            st = os.fstat(handle.fileno())
+            info = os.fstat(handle.fileno())
+            if not stat.S_ISREG(info.st_mode):
+                return None  # replaced by a FIFO/device since it was listed
             data = handle.read(self._max_file_size + 1)
         if len(data) > self._max_file_size:
-            return _Entry(st.st_mtime_ns, st.st_size, None, _EMPTY_NOTE)
+            return _Entry(info.st_mtime_ns, info.st_size, None, _EMPTY_NOTE)
         try:
             text = data.decode("utf-8")
         except UnicodeDecodeError:
-            return _Entry(st.st_mtime_ns, st.st_size, None, _EMPTY_NOTE)
-        return _Entry(st.st_mtime_ns, st.st_size, text, parse_note(text))
+            return _Entry(info.st_mtime_ns, info.st_size, None, _EMPTY_NOTE)
+        return _Entry(info.st_mtime_ns, info.st_size, text, parse_note(text))
 
     def _rebuild(self) -> None:
         resolver = _Resolver(self._entries)
@@ -622,7 +708,7 @@ class LinkIndex:
         self._out_adj, self._in_adj = out_adj, in_adj
 
     def _require(self, path: str) -> str:
-        cleaned = path.strip().replace("\\", "/").strip("/")
+        cleaned = _slashes(path)
         if cleaned in self._entries:
             return cleaned
         hit = self._resolver.lookup(cleaned) or self._resolver.lookup(f"{cleaned}.md")
@@ -636,8 +722,8 @@ class LinkIndex:
         """Resolve a link target (path part only) as written in ``source_path``."""
         with self._lock:
             self.refresh()
-            source = source_path.strip().replace("\\", "/").strip("/")
-            path = target.split("#", 1)[0].strip()
+            source = _slashes(source_path)
+            path = target.split("#", 1)[0].strip()  # link text: trimmed, as Obsidian
             if not path:
                 return self._resolver.lookup(source)
             hit = self._resolver.resolve(path, source)
@@ -906,22 +992,46 @@ class LinkIndex:
             }
             return plan, hashes
 
+    def _on_disk(self, path: str) -> str:
+        """The indexed (on-disk) spelling of a file or directory ``path``.
+
+        Exact first, then equal up to Unicode normalisation, then also up to case:
+        on APFS Vault opens ``NOTE.md`` for ``note.md`` and NFC for NFD names, and
+        links must be planned against the name the index knows. Raises
+        NoteNotFoundError if nothing indexed is at or under ``path`` (e.g. an empty
+        folder) and ValueError if several indexed spellings match equally well.
+        """
+        depth = path.count("/") + 1
+        heads = {
+            "/".join(parts[:depth])
+            for parts in (p.split("/") for p in self._entries)
+            if len(parts) >= depth
+        }
+        if path in heads:
+            return path
+        for fold in (_nfc, _folded):
+            wanted = fold(path)
+            found = sorted(h for h in heads if fold(h) == wanted)
+            if len(found) == 1:
+                return found[0]
+            if found:
+                raise ValueError(
+                    f"ambiguous path {path!r}: several indexed names match: "
+                    + ", ".join(repr(f) for f in found)
+                )
+        raise NoteNotFoundError(f"not in vault index: {path}")
+
     def _plan_moves(self, old: str, new: str) -> dict[str, str]:
+        old = self._on_disk(old)
         if old == new:
-            if old in self._entries or any(
-                p.startswith(old + "/") for p in self._entries
-            ):
-                return {}
-            raise NoteNotFoundError(f"not in vault index: {old}")
+            return {}
         if old in self._entries:
             moves = {old: new}
         else:
             prefix = old + "/"
-            members = [p for p in self._entries if p.startswith(prefix)]
-            if not members:
-                raise NoteNotFoundError(f"not in vault index: {old}")
-            if new.startswith(prefix):
+            if _folded(new).startswith(_folded(prefix)):  # as Vault.move checks it
                 raise ValueError("cannot move a directory into itself")
+            members = [p for p in self._entries if p.startswith(prefix)]
             moves = {p: f"{new}/{p[len(prefix) :]}" for p in members}
         staying = {_key(p) for p in self._entries if p not in moves}
         clash = sorted(dst for dst in moves.values() if _key(dst) in staying)

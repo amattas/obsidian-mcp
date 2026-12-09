@@ -475,14 +475,21 @@ def move_path(
         hashes: dict[str, str] = {}
         if update_links:
             # Validate both paths with the vault's rules (and codes) before planning.
-            vault.stat(source)
+            # The index plans against the on-disk spelling of the source, so a
+            # source Vault resolves case- or normalisation-insensitively (APFS)
+            # still gets its links repaired.
+            source_type = vault.stat(source)["type"]
             _require_free_destination(vault, source, destination)
             try:
                 plan, hashes = get_link_index().plan_link_updates_with_hashes(
                     source, destination
                 )
             except NoteNotFoundError:
-                pass  # nothing indexed under source (an empty folder): no links to fix
+                # Only a folder with no files under it (nothing indexed) has no
+                # links to fix. A file the index cannot find would leave its links
+                # dangling: fail before moving anything.
+                if source_type != "directory":
+                    raise
         moved = vault.move(source, destination)  # on failure nothing is rewritten
 
         updated: list[str] = []

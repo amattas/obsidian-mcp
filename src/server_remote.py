@@ -9,7 +9,7 @@ import hashlib
 import logging
 import os
 import urllib.parse
-from collections.abc import AsyncIterator, Callable
+from collections.abc import AsyncIterator, Callable, Mapping
 from contextlib import asynccontextmanager
 from typing import Any, Protocol
 
@@ -81,7 +81,14 @@ class _SecretRedactingFilter(logging.Filter):
     """Masks the path secrets in records of uvicorn's own loggers.
 
     uvicorn's access log (on by default under the `uvicorn` CLI) prints the request
-    path, which carries the key and hash; error tracebacks can include it too.
+    path, which carries the key and hash; at `--log-level trace` the `uvicorn.asgi`
+    logger prints the whole scope; error tracebacks can include the path too.
+
+    Redaction happens inside `msg` and each argument, keeping `args` a tuple (or
+    mapping) of the same arity: uvicorn's AccessFormatter unpacks it into
+    client/method/path/version/status. Only if a secret survives that (split across
+    arguments, or produced by a `%r` repr) is the record flattened to its redacted
+    message.
     """
 
     def __init__(self) -> None:
@@ -96,6 +103,21 @@ class _SecretRedactingFilter(logging.Filter):
             text = text.replace(secret, "[REDACTED]")
         return text
 
+    def _leaks(self, text: str) -> bool:
+        return any(secret in text for secret in self._secrets)
+
+    def _redact_arg(self, value: object) -> object:
+        if isinstance(value, str):
+            return self._redact(value)
+        # Numbers stay numbers so %d/%f keep working; filter()'s final check applies.
+        if value is None or isinstance(value, (int, float)):
+            return value
+        try:
+            text = str(value)  # e.g. the scope dict logged by uvicorn.asgi
+        except Exception:  # an unprintable arg: the final check below decides
+            return value
+        return self._redact(text) if self._leaks(text) else value
+
     def filter(self, record: logging.LogRecord) -> bool:
         if not self._secrets:
             return True
@@ -103,9 +125,20 @@ class _SecretRedactingFilter(logging.Filter):
             message = record.getMessage()
         except Exception:  # malformed record: let the handler report it
             return True
-        redacted = self._redact(message)
-        if redacted != message:
-            record.msg, record.args = redacted, None
+        if self._leaks(message):
+            if isinstance(record.msg, str):
+                record.msg = self._redact(record.msg)
+            args = record.args
+            if isinstance(args, tuple):
+                record.args = tuple(self._redact_arg(arg) for arg in args)
+            elif isinstance(args, Mapping):
+                record.args = {key: self._redact_arg(v) for key, v in args.items()}
+            try:
+                leaked = self._leaks(record.getMessage())
+            except Exception:  # a redacted arg no longer fits its placeholder
+                leaked = True
+            if leaked:
+                record.msg, record.args = self._redact(message), ()
         if record.exc_info:
             text = record.exc_text or logging.Formatter().formatException(
                 record.exc_info
@@ -117,11 +150,15 @@ class _SecretRedactingFilter(logging.Filter):
 
 
 _redacting_filter = _SecretRedactingFilter()
+# Every logger uvicorn writes to (uvicorn 0.56). A logger's filters see only the
+# records created on that logger, not those propagated from children, so each one
+# is listed: access (request line), error (tracebacks), asgi (scope at trace level).
+_UVICORN_LOGGERS = ("uvicorn.access", "uvicorn.error", "uvicorn.asgi")
 
 
 def _install_log_redaction(*secrets: str) -> None:
     _redacting_filter.add(*secrets)
-    for name in ("uvicorn.access", "uvicorn.error"):
+    for name in _UVICORN_LOGGERS:
         uvicorn_logger = logging.getLogger(name)
         if _redacting_filter not in uvicorn_logger.filters:
             uvicorn_logger.addFilter(_redacting_filter)
@@ -182,19 +219,22 @@ class _ServiceState:
         return True
 
 
-class LazyInitMiddleware:
-    """Initializes services on the first non-health request; 503 if that fails."""
+class LazyInitApp:
+    """Wraps the mounted MCP app: initializes services on its first request, 503 if
+    that fails.
+
+    It sits inside the mount, so only requests the router has already matched to
+    the authenticated prefix (or to "/" without a key) ever trigger initialization
+    or see a 503. Every other path, health included, is routed past it, so the
+    tarpit answers a wrong guess identically whether or not initialization works.
+    """
 
     def __init__(self, app: ASGIApp, state: _ServiceState) -> None:
         self.app = app
         self.state = state
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
-        if (
-            scope["type"] == "http"
-            and scope["path"] != HEALTH_PATH
-            and not await self.state.ensure_initialized()
-        ):
+        if scope["type"] == "http" and not await self.state.ensure_initialized():
             await Response(status_code=503)(scope, receive, send)
             return
         await self.app(scope, receive, send)
@@ -296,9 +336,7 @@ def create_app(
         lifespan=lifespan,
     )
 
-    # Middleware order: the last added runs first, so the security headers also
-    # cover the 503 from a failed lazy initialization.
-    app.add_middleware(LazyInitMiddleware, state=services)
+    # Wraps every response, including the 503 from a failed lazy initialization.
     app.add_middleware(SecurityHeadersMiddleware)
 
     # Ultra-lightweight health check endpoint - no service initialization.
@@ -315,8 +353,9 @@ def create_app(
         }
 
     # Mount the MCP app at /app/{api_key}/{api_key_hash} (or / without a key).
-    # The MCP app has its internal route /mcp.
-    app.mount(mount_path or "/", mcp_app)
+    # The MCP app has its internal route /mcp. Lazy initialization lives inside the
+    # mount (see LazyInitApp): an unauthenticated request never reaches it.
+    app.mount(mount_path or "/", LazyInitApp(mcp_app, services))
 
     # Add a custom 404 handler with anti-brute-force delay
     async def not_found_handler(request: Request, exc: Exception) -> Response:
@@ -352,8 +391,11 @@ def main() -> None:
 
     # Get configuration
     port = int(os.getenv("PORT", "8080"))
-    # Binding to all interfaces is required for container orchestration; enforce via HOST env var.
-    host = os.getenv("HOST", "0.0.0.0")  # nosec B104
+    # Binding to all interfaces is required for container orchestration; HOST
+    # overrides it. The literal has its own line: bandit checks every string on a
+    # `nosec B104` line and warns about the ones (like "HOST") it does not flag.
+    all_interfaces = "0.0.0.0"  # nosec B104
+    host = os.getenv("HOST", all_interfaces)
 
     if os.getenv("MCP_API_KEY"):
         logger.info(

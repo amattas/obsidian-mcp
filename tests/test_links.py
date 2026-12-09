@@ -19,6 +19,16 @@ def make_vault(root: Path, files: dict[str, str | bytes]) -> Path:
     return root
 
 
+def case_insensitive(directory: Path) -> bool:
+    """Runtime probe: does this filesystem treat names case-insensitively (APFS)?"""
+    probe = directory / "case-probe"
+    probe.touch()
+    try:
+        return (directory / "CASE-PROBE").exists()
+    finally:
+        probe.unlink()
+
+
 def link_tuples(text: str) -> list[tuple[object, ...]]:
     return [
         (lk.kind, lk.target, lk.subpath, lk.alias, lk.embed, lk.line)
@@ -137,6 +147,7 @@ RESOLVE_VAULT: dict[str, str | bytes] = {
     "deep/er/Unique.md": "",
     "assets/img.png": b"\x89PNG",
     "dotted.name.md": "",
+    " d/y.md": "",
 }
 
 
@@ -157,6 +168,7 @@ RESOLVE_VAULT: dict[str, str | bytes] = {
         ("", "a/x.md", "a/x.md"),
         ("missing", "root.md", None),
         ("./root", "a/x.md", None),
+        ("./y", " d/x.md", " d/y.md"),  # the source path is used as given
     ],
 )
 def test_resolve(tmp_path, target, source, expected):
@@ -290,6 +302,60 @@ def test_index_skips_hidden_symlinked_oversized_and_binary(tmp_path):
     assert index.metadata("big.md")["content_indexed"] is False
 
 
+class _Listing(list):
+    """An already-read os.scandir result, usable as a context manager."""
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        return None
+
+
+@pytest.mark.parametrize("swap_after", ["listing", "walk"])
+def test_index_never_follows_a_directory_swapped_for_a_symlink(
+    tmp_path, monkeypatch, swap_after
+):
+    # The parent directory of an indexed note becomes a symlink to an outside
+    # directory after it was listed: right after the vault root was listed
+    # ("listing"), or after the walk reached the note, before it is read ("walk").
+    outside = make_vault(tmp_path / "outside", {"note.md": "OUTSIDE_SECRET #leak"})
+    vault = make_vault(tmp_path / "vault", {"sub/note.md": "inside"})
+    swapped: list[bool] = []
+
+    def swap() -> None:
+        if not swapped:
+            swapped.append(True)
+            (vault / "sub").rename(tmp_path / "moved-away")
+            (vault / "sub").symlink_to(outside, target_is_directory=True)
+
+    if swap_after == "listing":
+        real_scandir = os.scandir
+
+        def scandir_then_swap(path):
+            with real_scandir(path) as it:
+                listing = _Listing(it)
+            swap()
+            return listing
+
+        monkeypatch.setattr(os, "scandir", scandir_then_swap)
+    else:
+        real_load = LinkIndex._load
+
+        def swap_then_load(self, *args, **kwargs):
+            if "sub/note.md" in args:
+                swap()
+            return real_load(self, *args, **kwargs)
+
+        monkeypatch.setattr(LinkIndex, "_load", swap_then_load)
+
+    index = LinkIndex(vault)
+    for _ in range(2):  # the racing scan, then a rescan that sees the symlink
+        assert index.search("OUTSIDE_SECRET", "content") == []
+        assert index.tags() == []
+    assert swapped
+
+
 def test_refresh_is_incremental(tmp_path, monkeypatch):
     vault = make_vault(tmp_path, {"a.md": "[[b]]", "b.md": "", "c.md": "[[b]]"})
     index = LinkIndex(vault)
@@ -405,6 +471,16 @@ def test_metadata(tmp_path):
     }
 
 
+def test_caller_paths_are_not_whitespace_trimmed(tmp_path):
+    # Vault accepts a leading space, so " a.md" and "a.md" are different notes.
+    # Link targets are trimmed (Obsidian), so only path-qualified links reach " a.md".
+    vault = {"a.md": "", " a.md": "", "n.md": "[[a]] [[ a]] [[./ a]]"}
+    index = LinkIndex(make_vault(tmp_path, vault))
+    assert index.metadata(" a.md")["path"] == " a.md"
+    assert [b["raw"] for b in index.backlinks(" a.md")] == ["[[./ a]]"]
+    assert [b["raw"] for b in index.backlinks("a.md")] == ["[[a]]", "[[ a]]"]
+
+
 # --------------------------------------------------------------------------- moves
 
 
@@ -486,6 +562,34 @@ def test_metadata(tmp_path):
             id="moved-note-own-links",
         ),
         pytest.param({"a.md": "[[b]]", "b.md": ""}, "b.md", "b.md", {}, id="no-op"),
+        pytest.param(
+            {"a.md": "", " a.md": "", "n.md": "[[a]] [[ a]] [[./ a]] [t](./%20a.md)"},
+            " a.md",
+            "b.md",
+            {"n.md": "[[a]] [[ a]] [[./b]] [t](./b.md)"},
+            id="leading-space-is-another-file",
+        ),
+        pytest.param(
+            {"Note.md": "", "n.md": "[[Note]]"},
+            "NOTE.md",
+            "renamed.md",
+            {"n.md": "[[renamed]]"},
+            id="source-case-differs",
+        ),
+        pytest.param(
+            {"Proj/a.md": "", "n.md": "[[Proj/a]]"},
+            "proj",
+            "Done",
+            {"n.md": "[[Done/a]]"},
+            id="directory-case-differs",
+        ),
+        pytest.param(
+            {"café.md": "", "n.md": "[[café]]"},
+            "café.md",
+            "x.md",
+            {"n.md": "[[x]]"},
+            id="nfd-on-disk-nfc-argument",
+        ),
     ],
 )
 def test_plan_link_updates(tmp_path, files, old, new, expected):
@@ -521,3 +625,12 @@ def test_plan_link_updates_rejects_invalid_moves(tmp_path, old, new, error):
     index = LinkIndex(make_vault(tmp_path, {"a.md": "", "b.md": "", "d/x.md": ""}))
     with pytest.raises(error):
         index.plan_link_updates(old, new)
+
+
+def test_plan_link_updates_refuses_to_guess_an_ambiguous_source(tmp_path):
+    if case_insensitive(tmp_path):
+        pytest.skip("needs a case-sensitive filesystem")
+    index = LinkIndex(make_vault(tmp_path, {"Note.md": "", "note.md": "[[Note]]"}))
+    with pytest.raises(ValueError, match="ambiguous"):
+        index.plan_link_updates("NOTE.md", "x.md")
+    assert index.plan_link_updates("Note.md", "x.md") == {"note.md": "[[x]]"}

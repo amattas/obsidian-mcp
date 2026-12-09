@@ -6,7 +6,7 @@ import os
 import stat
 import threading
 import time
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from pathlib import Path
 
@@ -217,6 +217,73 @@ def test_resolve_returns_real_path_inside_root(vault: Vault, root: Path) -> None
     real_root = Path(os.path.realpath(root))
     assert vault.resolve("", allow_root=True) == real_root
     assert vault.resolve("a/b.md") == real_root / "a" / "b.md"
+
+
+NFC_DIR, NFD_DIR = "Café", "Café"
+NFC_NAME, NFD_NAME = "Résumé.md", "Résumé.md"
+NFC_PATH, NFD_PATH = f"{NFC_DIR}/{NFC_NAME}", f"{NFD_DIR}/{NFD_NAME}"
+
+
+@pytest.fixture
+def exact_names(root: Path) -> Path:
+    """Skip on filesystems that already treat NFC and NFD names as one (APFS)."""
+    (root / NFD_NAME).write_bytes(b"")
+    normalizing = (root / NFC_NAME).exists()
+    (root / NFD_NAME).unlink()
+    if normalizing:
+        pytest.skip("filesystem is normalization-insensitive; nothing to fall back on")
+    return root
+
+
+@pytest.mark.parametrize(
+    ("op", "expected"),
+    [
+        (lambda v: v.read_text(NFC_PATH).path, NFD_PATH),
+        (lambda v: v.stat(NFC_PATH)["path"], NFD_PATH),
+        (lambda v: v.list_directory(NFC_DIR)[0]["path"], NFD_PATH),
+        (lambda v: v.write_file(NFC_PATH, "new\n")["path"], NFD_PATH),
+        (lambda v: v.move(NFC_PATH, "moved.md")["previous_path"], NFD_PATH),
+        (lambda v: v.delete(NFC_PATH)["trash_path"], f".trash/{NFD_PATH}"),
+        (
+            lambda v: v.create_file(f"{NFC_DIR}/new.md", "x")["path"],
+            f"{NFD_DIR}/new.md",
+        ),
+    ],
+    ids=["read", "stat", "list", "write", "move", "delete", "create_in_dir"],
+)
+def test_nfc_path_finds_nfd_name_on_disk(exact_names: Path, op, expected: str) -> None:
+    root = exact_names
+    (root / NFD_DIR).mkdir()
+    (root / NFD_DIR / NFD_NAME).write_bytes(b"old\n")
+    assert op(Vault(root)) == expected
+    # nothing was created under the caller's spelling next to the on-disk one
+    assert NFC_DIR not in os.listdir(root)
+    assert NFC_NAME not in os.listdir(root / NFD_DIR)
+
+
+@pytest.mark.parametrize(
+    ("on_disk", "requested", "found"),
+    [
+        (["Å.md", "Å.md"], "Å.md", "Å.md"),  # exact NFC wins
+        (["Å.md", "Å.md"], "Å.md", "Å.md"),  # exact NFD wins
+        (["Å.md", "Å.md"], "Å.md", None),  # NFD and ANGSTROM SIGN
+        (["Å.md"], "Å.md", "Å.md"),  # NFD request, NFC on disk
+    ],
+    ids=["exact_nfc", "exact_nfd", "ambiguous", "nfd_request"],
+)
+def test_normalization_fallback_prefers_exact_and_refuses_ambiguity(
+    exact_names: Path, on_disk: list[str], requested: str, found: str | None
+) -> None:
+    root = exact_names
+    for name in on_disk:
+        (root / name).write_bytes(name.encode())
+    vault = Vault(root)
+    if found is None:
+        with raises_code("invalid_path"):
+            vault.read_text(requested)
+        return
+    content = vault.read_text(requested)
+    assert (content.path, content.text) == (found, found)
 
 
 @pytest.mark.parametrize(
@@ -712,28 +779,62 @@ def test_without_hard_links_publishing_still_never_clobbers(
     assert not [p for p in snapshot(root) if Path(p).name.startswith(".obsidian-mcp-")]
 
 
-@pytest.mark.parametrize(
-    ("make", "path", "trash_names"),
-    [
-        (
-            lambda r: (
-                (r / "a").mkdir(exist_ok=True) or (r / "a" / "n.md").write_bytes(b"n")
-            ),
-            "a/n.md",
-            ["a/n.md", "a/n 1.md", "a/n 2.md"],
-        ),
-        (
-            lambda r: (r / "d" / "e").mkdir(parents=True, exist_ok=True),
-            "d",
-            ["d", "d 1", "d 2"],
-        ),
+def _file(rel: str) -> Callable[[Path], None]:
+    def make(r: Path) -> None:
+        (r / rel).parent.mkdir(parents=True, exist_ok=True)
+        (r / rel).write_bytes(b"n")
+
+    return make
+
+
+def _dir_to_file(r: Path) -> None:
+    (r / "sub").rmdir()  # left empty by the previous delete
+    (r / "sub").write_bytes(b"n")
+
+
+def _trash_symlink_then_file(r: Path) -> None:
+    (r / ".trash").mkdir()
+    (r / ".trash" / "sub").symlink_to(r.parent / "outside", target_is_directory=True)
+    _file("sub/a.md")(r)
+
+
+LONG = "x" * 252 + ".md"  # 255 bytes: NAME_MAX
+MULTI = "a" + "é" * 125 + ".md"  # 254 bytes; a " 1" suffix lands inside an é
+
+# Steps of (prepare the vault, path to delete, expected path inside .trash).
+TRASH_SEQUENCES = {
+    "file": [
+        (_file("a/n.md"), "a/n.md", name) for name in ("a/n.md", "a/n 1.md", "a/n 2.md")
     ],
-    ids=["file", "directory"],
-)
+    "directory": [(_file("d/e/f.md"), "d", name) for name in ("d", "d 1", "d 2")],
+    "name_max": [
+        (_file(LONG), LONG, LONG),
+        (_file(LONG), LONG, "x" * 250 + " 1.md"),
+    ],
+    "name_max_utf8": [
+        (_file(MULTI), MULTI, MULTI),
+        (_file(MULTI), MULTI, "a" + "é" * 124 + " 1.md"),
+    ],
+    "file_occupies_trash_parent": [
+        (_file("sub"), "sub", "sub"),
+        (_file("sub/a.md"), "sub/a.md", "sub 1/a.md"),
+        (_file("sub/a.md"), "sub/a.md", "sub 1/a 1.md"),
+    ],
+    "directory_occupies_trash_name": [
+        (_file("sub/a.md"), "sub/a.md", "sub/a.md"),
+        (_dir_to_file, "sub", "sub 1"),
+    ],
+    "symlink_occupies_trash_parent": [
+        (_trash_symlink_then_file, "sub/a.md", "sub 1/a.md"),
+    ],
+}
+
+
+@pytest.mark.parametrize("steps", TRASH_SEQUENCES.values(), ids=TRASH_SEQUENCES)
 def test_delete_moves_to_trash_with_numeric_suffix(
-    root: Path, vault: Vault, make, path: str, trash_names: list[str]
+    root: Path, outside: Path, vault: Vault, steps
 ) -> None:
-    for expected in trash_names:
+    for make, path, expected in steps:
         make(root)
         result = vault.delete(path)
         assert result["path"] == path
@@ -741,6 +842,7 @@ def test_delete_moves_to_trash_with_numeric_suffix(
         assert (root / ".trash" / expected).exists()
         assert not (root / path).exists()
     assert ".trash" not in [e["name"] for e in vault.list_directory("")]
+    assert snapshot(outside) == {"secret.md": b"SECRET\n"}  # no symlink followed
     with raises_code("not_found"):
         vault.delete(path)
 

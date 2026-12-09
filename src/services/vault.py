@@ -11,8 +11,16 @@ Confinement
     carry (``* " \\ / < > : | ?``), trailing dots/spaces, or segments starting
     with ``.`` (which blocks ``..``, ``.obsidian/``, ``.trash/``, ``.git/``;
     `Vault.delete` is the only writer into ``.trash``). `Vault.resolve` then
-    lstat-walks the existing components, refuses symlinks, and checks that the
-    real path is inside the real root.
+    walks the existing components fd-relative without following symlinks,
+    refuses symlinks, maps each component to its on-disk name, and checks that
+    the real path is inside the real root.
+
+    On-disk names: the exact name always wins; if it is missing, the single
+    directory entry whose NFC form equals the requested component's NFC form is
+    used (a vault synced from macOS holds NFD names, and Linux filesystems
+    compare bytes). That entry must pass the same segment checks (no dot prefix
+    etc.); several matches are refused as ambiguous. Returned paths use the
+    on-disk names; components that do not exist yet keep the caller's spelling.
 
     The operations themselves never use that resolved path. They re-walk from
     the root with ``openat(O_DIRECTORY | O_NOFOLLOW)`` one component at a time
@@ -23,14 +31,17 @@ Confinement
     check-then-use gap on the path itself.
 
 Atomic writes
-    Content is written to a dot-prefixed temp file in the same directory, fsynced,
-    then published with ``rename`` (overwrite) or ``link`` (create, which fails
-    if the name exists), and the directory is fsynced. The temp file is removed on
-    any failure. The sync watcher never sees a partially written note.
+    Content is written to a temp file ``.obsidian-mcp-<16 hex>.tmp`` in the same
+    directory, fsynced, then published with ``rename`` (overwrite) or ``link``
+    (create, which fails if the name exists), and the directory is fsynced. The
+    temp file is removed on any failure. The sync watcher never sees a partially
+    written note.
 
-    Assumption: the headless sync client ignores dot-prefixed files, as Obsidian
-    Sync does for hidden files. ``node_modules/obsidian-headless`` was not
-    installed when this was written, so this was not verified against its source.
+    ``ob`` never tracks or syncs a path with a component starting with ``.``
+    (verified in the obsidian-headless 0.0.14 source; DECISIONS.md, "ob CLI
+    findings" 5), so the temp files are never uploaded. A same-directory rename
+    raises an inotify ``IN_MOVED_TO`` for the target, which ``ob`` re-stats and
+    syncs; that is read from the source and still to be confirmed live on Linux.
 
 Residual races (accepted; only this process and ``ob`` write to the vault):
     * A directory fd held mid-operation follows that directory if another process
@@ -49,6 +60,9 @@ Residual races (accepted; only this process and ``ob`` write to the vault):
       the vault would be readable and writable (writes replace the vault name, not
       the outside inode). Creating such a link needs shell access to the vault;
       this module only creates transient same-directory links.
+    * On-disk names are mapped once per operation, before its walk. An entry
+      renamed in between makes the operation fail with ``not_found``; the walk
+      still never follows a symlink.
 """
 
 import errno
@@ -338,6 +352,89 @@ def _open_dir_at(dir_fd: int, name: str, rel: str) -> int:
         raise
 
 
+def _match_at(dir_fd: int, segment: str, rel: str) -> tuple[str, os.stat_result] | None:
+    """Find segment in dir_fd: (on-disk name, lstat) or None if it is missing.
+
+    The exact name always wins. Otherwise the single entry whose NFC form equals
+    segment's is used: a vault synced from macOS can hold NFD names that a caller
+    spells in NFC (or the reverse), and Linux filesystems compare names bytewise.
+    The candidate must itself be an addressable name (no dot prefix etc.), and
+    several candidates are refused rather than guessed between.
+    """
+    info = _lstat_at(dir_fd, segment)
+    if info is not None:
+        return segment, info
+    wanted = unicodedata.normalize("NFC", segment)
+    with os.scandir(dir_fd) as entries:
+        matches = [
+            entry.name
+            for entry in entries
+            if unicodedata.normalize("NFC", entry.name) == wanted
+            and _segment_problem(entry.name) is None
+        ]
+    if len(matches) > 1:
+        raise VaultError(
+            "invalid_path",
+            f"ambiguous name: {len(matches)} entries match {_show(rel)} "
+            "under Unicode normalization",
+        )
+    if not matches:
+        return None
+    info = _lstat_at(dir_fd, matches[0])
+    return None if info is None else (matches[0], info)
+
+
+def _try_open_dir(dir_fd: int, name: str) -> int | None:
+    """Open a child directory without following a symlink; None if a non-directory
+    (symlink included) holds the name. FileNotFoundError propagates."""
+    try:
+        return os.open(name, _DIR_FLAGS, dir_fd=dir_fd)
+    except OSError as exc:
+        if exc.errno == errno.ENOTDIR or exc.errno in _SYMLINK_ERRNOS:
+            return None
+        raise
+
+
+def _make_dir_at(dir_fd: int, name: str) -> int | None:
+    """Open the child directory name, creating it if missing (see _try_open_dir)."""
+    try:
+        return _try_open_dir(dir_fd, name)
+    except FileNotFoundError:
+        pass
+    try:
+        os.mkdir(name, 0o777, dir_fd=dir_fd)
+    except FileExistsError:
+        pass  # created meanwhile; the open below checks what it is
+    else:
+        _fsync_dir(dir_fd)
+    return _try_open_dir(dir_fd, name)
+
+
+def _suffixed(name: str, n: int) -> str:
+    """name with " n" before its extension ("a.md" -> "a 1.md").
+
+    The stem is cut on a UTF-8 character boundary so the result fits
+    MAX_SEGMENT_BYTES (NAME_MAX); an extension too long to keep is treated as
+    part of the stem. Names here are validated, so they encode as UTF-8.
+    """
+    stem, dot, ext = name.rpartition(".")
+    if not dot or not stem:
+        stem, ext = name, ""
+    tail = f" {n}.{ext}" if ext else f" {n}"
+    budget = MAX_SEGMENT_BYTES - len(tail.encode())
+    if budget < 1:
+        stem, tail = name, f" {n}"
+        budget = MAX_SEGMENT_BYTES - len(tail.encode())
+    return stem.encode()[:budget].decode("utf-8", "ignore") + tail
+
+
+def _trash_candidates(name: str) -> Iterator[str]:
+    """name, then "name 1", "name 2", ... up to MAX_TRASH_SUFFIX."""
+    yield name
+    for n in range(1, MAX_TRASH_SUFFIX + 1):
+        yield _suffixed(name, n)
+
+
 def _fsync_dir(dir_fd: int) -> None:
     try:
         os.fsync(dir_fd)
@@ -507,27 +604,13 @@ class Vault:
     # -- path checks -------------------------------------------------------- #
 
     def resolve(self, rel_path: str, *, allow_root: bool = False) -> Path:
-        """Validate rel_path and return its real absolute path inside the vault.
+        """Validate rel_path and return its real absolute path inside the vault,
+        spelled with the on-disk names of its existing components.
 
         The result reflects the filesystem at call time only; vault operations
         re-check every component with no-follow fd-relative calls.
         """
-        segments = _segments(rel_path, allow_root=allow_root)
-        current = self._root
-        for segment in segments:
-            current = current / segment
-            try:
-                info = os.lstat(current)
-            except FileNotFoundError:
-                break
-            except NotADirectoryError:
-                raise VaultError(
-                    "not_a_directory", f"a parent is not a directory: {_show(rel_path)}"
-                ) from None
-            if st.S_ISLNK(info.st_mode):
-                raise VaultError(
-                    "invalid_path", f"symlinks are not allowed: {_show(rel_path)}"
-                )
+        segments = self._locate(_segments(rel_path, allow_root=allow_root), rel_path)
         real = Path(os.path.realpath(self._root.joinpath(*segments)))
         if not real.is_relative_to(self._root):
             raise VaultError(
@@ -535,8 +618,42 @@ class Vault:
             )
         return real
 
+    def _locate(self, segments: tuple[str, ...], rel_path: str) -> tuple[str, ...]:
+        """Map validated segments to on-disk names (see `_match_at`).
+
+        Walks from the root with no-follow fd-relative calls and refuses a symlink
+        at any existing component. Components from the first missing one on keep
+        the caller's spelling, so new files are created with the name as given.
+        """
+        names = list(segments)
+        fd = os.open(self._root, _DIR_FLAGS)
+        try:
+            for depth, segment in enumerate(segments):
+                found = _match_at(fd, segment, rel_path)
+                if found is None:
+                    break
+                names[depth], info = found
+                if st.S_ISLNK(info.st_mode):
+                    raise VaultError(
+                        "invalid_path", f"symlinks are not allowed: {_show(rel_path)}"
+                    )
+                if depth == len(segments) - 1:
+                    break
+                if not st.S_ISDIR(info.st_mode):
+                    raise VaultError(
+                        "not_a_directory",
+                        f"a parent is not a directory: {_show(rel_path)}",
+                    )
+                child = _open_dir_at(fd, names[depth], _join(*names[: depth + 1]))
+                os.close(fd)
+                fd = child
+        finally:
+            os.close(fd)
+        return tuple(names)
+
     def _prepare(self, rel_path: str, *, allow_root: bool = False) -> tuple[str, ...]:
-        segments = _segments(rel_path, allow_root=allow_root)
+        """Validate rel_path; return its segments with on-disk names."""
+        segments = self._locate(_segments(rel_path, allow_root=allow_root), rel_path)
         self.resolve(rel_path, allow_root=allow_root)
         return segments
 
@@ -925,24 +1042,50 @@ class Vault:
             self._parent_dir(segments, create=False) as parent,
         ):
             _, kind = self._existing(parent, name, rel)
-            trash_segments = (TRASH_DIR, *segments)
-            with self._parent_dir(trash_segments, create=True) as trash_parent:
+            with self._trash_dir(segments[:-1]) as (trash_parent, trash_dirs):
                 trash_name = self._free_trash_name(trash_parent, name)
-                trash_rel = _join(TRASH_DIR, *segments[:-1], trash_name)
+                trash_rel = _join(TRASH_DIR, *trash_dirs, trash_name)
                 _rename_noreplace(parent, name, trash_parent, trash_name, trash_rel)
                 _fsync_dir(trash_parent)
             _fsync_dir(parent)
         return {"path": rel, "trash_path": trash_rel, "type": kind}
 
+    @contextmanager
+    def _trash_dir(self, dirs: tuple[str, ...]) -> Iterator[tuple[int, list[str]]]:
+        """Yield an fd for .trash/<dirs>, created as needed, and the names used.
+
+        A component already held by a non-directory (an earlier deleted file, a
+        symlink, which is never followed) is replaced by its first sibling from
+        `_trash_candidates` that is a directory or free, so a delete is never
+        blocked by what is already in the trash.
+        """
+        fd = os.open(self._root, _DIR_FLAGS)
+        try:
+            trash = _make_dir_at(fd, TRASH_DIR)
+            if trash is None:
+                raise VaultError("not_a_directory", f"not a directory: {TRASH_DIR!r}")
+            os.close(fd)
+            fd = trash
+            used: list[str] = []
+            for name in dirs:
+                for candidate in _trash_candidates(name):
+                    child = _make_dir_at(fd, candidate)
+                    if child is not None:
+                        break
+                else:
+                    raise VaultError(
+                        "conflict", "too many items with this name in the trash"
+                    )
+                os.close(fd)
+                fd = child
+                used.append(candidate)
+            yield fd, used
+        finally:
+            os.close(fd)
+
     @staticmethod
     def _free_trash_name(trash_fd: int, name: str) -> str:
-        if _lstat_at(trash_fd, name) is None:
-            return name
-        stem, dot, ext = name.rpartition(".")
-        if not dot or not stem:
-            stem, ext = name, ""
-        for n in range(1, MAX_TRASH_SUFFIX + 1):
-            candidate = f"{stem} {n}.{ext}" if ext else f"{stem} {n}"
+        for candidate in _trash_candidates(name):
             if _lstat_at(trash_fd, candidate) is None:
                 return candidate
         raise VaultError("conflict", "too many items with this name in the trash")

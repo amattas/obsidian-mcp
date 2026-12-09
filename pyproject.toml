@@ -48,7 +48,8 @@ branch = true
 
 [tool.coverage.report]
 fail_under = 80
-exclude_also = ["if TYPE_CHECKING:", "raise NotImplementedError", "\\.\\.\\."]
+# A bare `...` statement line (stub bodies), not every line containing "...".
+exclude_also = ["if TYPE_CHECKING:", "raise NotImplementedError", "^\\s*\\.\\.\\.\\s*$"]
 
 [tool.mypy]
 python_version = "3.14"
