@@ -13,6 +13,19 @@ Recorded decisions for obsidian-mcp. Treat as final.
 9. **Shutdown budget**: uvicorn graceful shutdown 10 s (`timeout_graceful_shutdown`, so tarpitted requests cannot hold shutdown for 30 s), then the supervisor's stop: 20 s after SIGTERM, then SIGKILL and up to 5 s for the reap (`_KILL_WAIT`). Total 35 s, plus up to 2 s to drain `ob`'s output pipes (`_DRAIN_WAIT`). The pod therefore needs `terminationGracePeriodSeconds` of at least 40.
 10. **Log redaction is an allowlist**: on uvicorn's loggers (`uvicorn.access`, `uvicorn.error`, `uvicorn.asgi`) a request target is printed only if the raw target is exactly `/app/health`; any other target becomes `[REDACTED]`, and a logged scope's query string, root path and headers are always replaced. Matching secrets or path patterns was tried and kept missing encodings and near-misses. Free-text records (other messages, tracebacks) keep exact-secret masking only, because a rule for path-like tokens would also redact the file paths in tracebacks.
 
+## Live sync test (2026-12-09)
+
+Run against a real Obsidian Sync vault with the `obsidian-mcp:dev` image (arm64, read-only root, uid 1000, all capabilities dropped), after an interactive `ob login` and `ob sync-setup` on the volume; the server ran with `OBSIDIAN_SYNC_ENABLED=true` and no credentials in its environment. Confirms the `[live]` items below except the unattended login:
+
+- A linked, logged-in volume needs no credentials: the supervisor went straight to `running` (0 restarts).
+- Linux inotify sees the vault writer's rename/hard-link publishes: each MCP write was uploaded about 1 s later (a rewrite of an already-uploading file about 9 s later). No `.obsidian-mcp-*.tmp` name ever appeared in `sync.log`.
+- `move_path` shows up as upload of the new path plus a remote delete of the old one; `delete_path` (move to `.trash/`) shows up as remote deletes of the files and folders.
+- A remote edit was downloaded and returned by `read_note`.
+- `docker stop`: `ob` logged "Received signal to shut down", the supervisor went `running -> stopped`, the container exited in under 1 s with code 143, no orphan processes.
+- Works with a read-only root filesystem (`/data` and `/tmp` writable).
+
+Not covered: the unattended bootstrap (`ob login` with the password on stdin and `--mfa` from `OBSIDIAN_TOTP_SECRET`, then `sync-setup`), amd64, and a fresh GKE PVC.
+
 ## ob CLI findings (obsidian-headless 0.0.14)
 
 Recon of the pinned package (`npm ci`, scripts disabled; no login, no network call to Obsidian). Evidence is `node_modules/obsidian-headless/cli.js` line:column (the file is minified into 171 long lines). **[src]** = verified from source (some also run locally against a fake config dir with no network); **[live]** = still needs a test with a real account / on Linux.
