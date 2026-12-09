@@ -11,6 +11,7 @@ Recorded decisions for obsidian-mcp. Treat as final.
 7. **Out of scope**: binary attachments, Obsidian Publish, editing `.obsidian`.
 8. **Container init**: the image runs the server under an init process (`tini` as the entrypoint, or `docker run --init`). As PID 1 the Python server would not reap orphaned processes, so the `ob` grandchildren the supervisor SIGKILLs as a process group would stay zombies (`tests/test_sync.py::test_stop_kills_stubborn_child_and_its_group` fails when the suite runs as PID 1).
 9. **Shutdown budget**: uvicorn graceful shutdown 10 s (`timeout_graceful_shutdown`, so tarpitted requests cannot hold shutdown for 30 s), then the supervisor's stop: 20 s after SIGTERM, then SIGKILL and up to 5 s for the reap (`_KILL_WAIT`). Total 35 s, plus up to 2 s to drain `ob`'s output pipes (`_DRAIN_WAIT`). The pod therefore needs `terminationGracePeriodSeconds` of at least 40.
+10. **Log redaction is an allowlist**: on uvicorn's loggers (`uvicorn.access`, `uvicorn.error`, `uvicorn.asgi`) a request target is printed only if the raw target is exactly `/app/health`; any other target becomes `[REDACTED]`, and a logged scope's query string, root path and headers are always replaced. Matching secrets or path patterns was tried and kept missing encodings and near-misses. Free-text records (other messages, tracebacks) keep exact-secret masking only, because a rule for path-like tokens would also redact the file paths in tracebacks.
 
 ## ob CLI findings (obsidian-headless 0.0.14)
 

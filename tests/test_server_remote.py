@@ -354,6 +354,8 @@ def test_lifespan_starts_and_stops_supervisor() -> None:
 class UvicornAccessLog:
     """Logs each request exactly as uvicorn's HTTP protocols do (`--access-log`)."""
 
+    last_target = ""  # the raw request target uvicorn prints
+
     def __init__(self, app: Any) -> None:
         self.app = app
 
@@ -364,11 +366,13 @@ class UvicornAccessLog:
 
         async def send_and_log(message: Any) -> None:
             if message["type"] == "http.response.start":
+                target = get_path_with_query_string(scope)  # raw, still encoded
+                UvicornAccessLog.last_target = target
                 logging.getLogger("uvicorn.access").info(
                     '%s - "%s %s HTTP/%s" %d',
                     get_client_addr(scope),
                     scope["method"],
-                    get_path_with_query_string(scope),  # the raw, still-encoded path
+                    target,
                     scope["http_version"],
                     message["status"],
                 )
@@ -377,26 +381,50 @@ class UvicornAccessLog:
         await self.app(scope, receive, send_and_log)
 
 
-def _encoded(text: str, upper: bool = False) -> str:
-    return "".join(f"%{b:02X}" if upper else f"%{b:02x}" for b in text.encode())
+def _encoded(text: str, upper: bool = False, times: int = 1) -> str:
+    encoded = "".join(f"%{b:02X}" if upper else f"%{b:02x}" for b in text.encode())
+    for _ in range(times - 1):
+        encoded = encoded.replace("%", "%25")  # "%74" -> "%2574"
+    return encoded
+
+
+def _runs(secret: str, length: int = 12) -> set[str]:
+    folded = secret.casefold()
+    return {folded[i : i + length] for i in range(len(folded) - length + 1)}
+
+
+SECRET_RUNS = _runs(KEY) | _runs(HASH)
+NEAR_KEY, NEAR_HASH = KEY[:-1], HASH[:-1]
+R = "[REDACTED]"
 
 
 @pytest.mark.parametrize(
     ("path", "status", "logged"),
     [
-        (MCP_PATH, 200, "/app/[REDACTED]"),
-        (f"/app/%74{KEY[1:]}/{HASH}/mcp", 200, "/app/[REDACTED]"),  # 1 char encoded
-        (f"/app/{_encoded(KEY)}/{HASH}/mcp", 200, "/app/[REDACTED]"),
-        (f"/app/{KEY}/{_encoded(HASH, upper=True)}/mcp", 200, "/app/[REDACTED]"),
-        (f"/app%2F{KEY}%2f{HASH}/mcp", 200, "/app/[REDACTED]"),  # encoded slashes
-        (f"/%61pp/{KEY}/{HASH}/mcp", 200, "/app/[REDACTED]"),  # encoded "app"
-        (f"/app/{KEY}/{HASH.upper()}/mcp", 404, "/app/[REDACTED]"),
-        (f"/app/{KEY.upper()}/{HASH}/mcp", 404, "/app/[REDACTED]"),
-        (f"/app/{KEY[:-1]}/{HASH}/mcp", 404, "/app/[REDACTED]"),
-        (f"/app/{KEY}/{HASH[:-1]}/mcp", 404, "/app/[REDACTED]"),  # 63 characters
-        (f"/app/{KEY}/{'0' * 64}/mcp", 404, "/app/[REDACTED]"),
-        (f"/app/{KEY}/{HASH}", 404, "/app/[REDACTED]"),
-        ("/app/health", 405, "/app/health"),  # stays readable
+        (MCP_PATH, 200, R),
+        (f"/app/%74{KEY[1:]}/{HASH}/mcp", 200, R),  # 1 char encoded
+        (f"/app/{_encoded(KEY)}/{HASH}/mcp", 200, R),
+        (f"/app/{KEY}/{_encoded(HASH, upper=True)}/mcp", 200, R),
+        (f"/app%2F{KEY}%2f{HASH}/mcp", 200, R),  # encoded slashes
+        (f"/%61pp/{KEY}/{HASH}/mcp", 200, R),  # encoded "app"
+        # Double-encoded: 200 only because TestClient decodes the path twice (httpx's
+        # URL.path, then unquote); uvicorn decodes once, so a real server says 404.
+        (f"/%2561pp/{_encoded(KEY, times=2)}/{_encoded(HASH, times=2)}/mcp", 200, R),
+        (f"/app%252F{KEY}%252F{HASH}/mcp", 200, R),
+        (f"/app/{KEY}/{HASH.upper()}/mcp", 404, R),
+        (f"/app/{KEY.upper()}/{HASH}/mcp", 404, R),
+        (f"/app/{NEAR_KEY}/{HASH}/mcp", 404, R),
+        (f"/app/{KEY}/{NEAR_HASH}/mcp", 404, R),  # 63 characters
+        (f"/app/{KEY}/{'0' * 64}/mcp", 404, R),
+        (f"/app/{KEY}/{HASH}", 404, R),
+        (f"/app/health'{NEAR_KEY}/{NEAR_HASH}", 404, R),
+        (f'/app/health"{NEAR_KEY}', 404, R),
+        (f"/app;{NEAR_KEY}/{NEAR_HASH}", 404, R),
+        (f"/app%5C{NEAR_KEY}%5C{NEAR_HASH}", 404, R),
+        (f"/?k={NEAR_KEY}", 404, R),
+        (f"/app/health?x={KEY}", 405, R),
+        ("/app/health/", 404, R),
+        ("/app/health", 405, "/app/health"),  # the one target that stays readable
     ],
     ids=[
         "exact",
@@ -405,12 +433,21 @@ def _encoded(text: str, upper: bool = False) -> str:
         "hash_encoded_upper_hex",
         "slashes_encoded",
         "app_encoded",
+        "double_encoded",
+        "slashes_double_encoded",
         "hash_uppercase",
         "key_uppercase",
         "key_truncated",
         "hash_63_chars",
         "hash_wrong",
         "prefix_only",
+        "health_quote",
+        "health_double_quote",
+        "semicolon",
+        "backslash_encoded",
+        "query",
+        "health_query",
+        "health_slash",
         "health",
     ],
 )
@@ -431,6 +468,9 @@ def test_key_and_hash_never_logged(
         except RuntimeError:
             logging.getLogger("uvicorn.error").exception("Exception in ASGI app")
         error_log = logging.getLogger("uvicorn.error")
+        # uvicorn's websocket protocols log the target on this logger
+        target = UvicornAccessLog.last_target
+        error_log.info('%s - "WebSocket %s" 403', "testclient:50000", target)
         error_log.warning("%(path)s", {"path": MCP_PATH})  # mapping args
         error_log.warning("%s%s", KEY[:4], KEY[4:])  # split across args: flattened
     # uvicorn's own formatters (LOGGING_CONFIG); AccessFormatter unpacks record.args
@@ -448,11 +488,17 @@ def test_key_and_hash_never_logged(
     assert server_side["uvicorn.access"] == [
         f'testclient:50000 - "POST {logged} HTTP/1.1" {status} {phrase}'
     ]
-    # in any encoding or case, and for near-misses: no run of the key or hash
+    assert f'testclient:50000 - "WebSocket {logged}" 403' in "\n".join(
+        server_side["uvicorn.error"]
+    )
+    # in any encoding or case, and for near-misses: no 12-character run of either
     for message in [m for messages in server_side.values() for m in messages]:
-        plain = urllib.parse.unquote(message).lower()
-        assert KEY[1:-1].lower() not in plain
-        assert HASH[1:9] not in plain
+        forms = [message]
+        for _ in range(3):
+            forms.append(urllib.parse.unquote(forms[-1]))
+        for form in forms:
+            folded = form.casefold()
+            assert not [run for run in SECRET_RUNS if run in folded], form
 
 
 def test_service_accessors_are_lazy_singletons(
