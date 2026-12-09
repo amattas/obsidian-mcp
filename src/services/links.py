@@ -5,13 +5,14 @@ may modify files at any time, so every query rescans the tree by
 ``(mtime_ns, size)`` and reparses only what changed.
 
 Confinement: the scan never resolves a path string. It opens the vault root once
-and descends with ``openat(O_DIRECTORY | O_NOFOLLOW)`` from the parent directory
-fd, lists each directory through its fd, and reads each note with
-``openat(O_NOFOLLOW)`` relative to the fd of the directory it was listed in. A
-directory or file replaced by a symlink at any point is skipped, never followed,
-so content from outside the vault cannot enter the index. As in ``vault.py``, a
-directory fd held while it is renamed follows the directory; ``ob`` does not
-move vault directories outside the vault.
+and opens every directory relative to an open ancestor's fd with
+``openat(O_DIRECTORY | O_NOFOLLOW)``, one component at a time, lists it through
+its fd, and reads each note with ``openat(O_NOFOLLOW)`` relative to the fd of the
+directory it was listed in. A directory or file replaced by a symlink at any
+point is skipped, never followed, so content from outside the vault cannot enter
+the index. At most ``_MAX_DIR_FDS`` (+2 transient) directory fds are open,
+whatever the depth. As in ``vault.py``, a directory fd held while it is renamed
+follows the directory; ``ob`` does not move vault directories outside the vault.
 """
 
 import errno
@@ -55,6 +56,8 @@ _MD_SAFE = "/!$&'*+,;=:@"
 _DIR_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
 # O_NONBLOCK: a FIFO swapped in after listing must not hang the open.
 _READ_FLAGS = os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK
+# Directory fds a scan keeps open on its current path (deeper trees reopen).
+_MAX_DIR_FDS = 32
 # A symlink (or a non-directory) where a directory or file was listed.
 _REPLACED_ERRNOS = frozenset({errno.ELOOP, errno.EMLINK, errno.ENOTDIR})
 
@@ -458,6 +461,15 @@ class _Resolver:
 
 
 @dataclass(slots=True)
+class _Folder:
+    """A folder on the scan's current path; ``fd`` is None once evicted."""
+
+    parts: tuple[str, ...]
+    fd: int | None
+    subfolders: list[str] = field(default_factory=list)
+
+
+@dataclass(slots=True)
 class _Entry:
     mtime_ns: int
     size: int
@@ -495,6 +507,32 @@ def _nfc(path: str) -> str:
 def _folded(path: str) -> str:
     # Matches Vault's lock key: one key for every spelling APFS treats as equal.
     return unicodedata.normalize("NFC", path).casefold()
+
+
+def _disk_name(dir_fd: int, part: str, listing: list[str], path: str) -> str | None:
+    """The entry of ``listing`` (names in ``dir_fd``) that ``part`` opens.
+
+    Exact, else the single NFC-equal entry (Vault's rule for NFD names synced
+    from macOS). Else, only when the filesystem itself resolves ``part`` (a
+    case-insensitive volume such as APFS), the single entry equal up to NFC and
+    case; on a case-sensitive filesystem ``Docs`` is not ``DOCS``. None if
+    ``part`` does not exist. ValueError if several entries match.
+    """
+    if part in listing:
+        return part
+    matches = [n for n in listing if _nfc(n) == _nfc(part)]
+    if not matches:
+        try:
+            os.stat(part, dir_fd=dir_fd, follow_symlinks=False)
+        except OSError:
+            return None
+        matches = [n for n in listing if _folded(n) == _folded(part)]
+    if len(matches) > 1:
+        raise ValueError(
+            f"ambiguous path {path!r}: several names match {part!r}: "
+            + ", ".join(repr(m) for m in sorted(matches))
+        )
+    return matches[0] if matches else None
 
 
 def _jsonable(value: Any) -> Any:
@@ -582,13 +620,73 @@ class LinkIndex:
                 logger.warning("cannot open %s: %s", rel, exc.strerror)
             return None
 
+    def _files(self, folder: _Folder) -> Iterator[tuple[int, str, str, os.stat_result]]:
+        """List ``folder`` through its fd: queue its subfolders, yield its files."""
+        fd = folder.fd
+        if fd is None:
+            return
+        prefix = "".join(f"{p}/" for p in folder.parts)
+        for entry in self._list(fd, prefix.rstrip("/")):
+            name = entry.name
+            rel = prefix + name
+            try:
+                # d_type only: the O_NOFOLLOW open of the subfolder is the check.
+                if entry.is_dir(follow_symlinks=False):
+                    folder.subfolders.append(name)
+                    continue
+                info = entry.stat(follow_symlinks=False)  # fstatat, no follow
+            except FileNotFoundError:
+                continue  # removed by sync since the listing
+            except OSError as exc:
+                logger.warning("cannot stat %s: %s", rel, exc.strerror)
+                continue
+            if stat.S_ISREG(info.st_mode):  # not symlinks, FIFOs, sockets
+                yield fd, name, rel, info
+        folder.subfolders.sort(reverse=True)  # popped in name order: deterministic
+
+    def _reopen(self, path: list[_Folder]) -> int | None:
+        """The fd of ``path[-1]``, reopened from the nearest open ancestor (one
+        no-follow open per component) if it was evicted; None if it is gone.
+
+        The folders reopened on the way keep their fds (within the cap), so the
+        next folders the scan climbs back to are usually still open.
+        """
+        top = path[-1]
+        if top.fd is not None:
+            return top.fd
+        # The root fd is never evicted, so an open ancestor always exists.
+        anchor = max(i for i, f in enumerate(path) if f.fd is not None)
+        fd = path[anchor].fd
+        for folder in path[anchor + 1 :]:
+            if fd is None:
+                return None
+            fd = self._open_dir(fd, folder.parts[-1], "/".join(folder.parts))
+            folder.fd = fd
+            self._evict(path)  # never closes the folder just opened
+        return fd
+
+    @staticmethod
+    def _evict(path: list[_Folder]) -> None:
+        """Close the shallowest fds (never the root's or the newest) over the cap."""
+        open_count = sum(f.fd is not None for f in path)
+        for folder in path[1:-1]:
+            if open_count <= _MAX_DIR_FDS:
+                return
+            if folder.fd is not None:
+                os.close(folder.fd)
+                folder.fd = None
+                open_count -= 1
+
     def _walk(self) -> Generator[tuple[int, str, str, os.stat_result]]:
         """Yield ``(dir_fd, name, rel, lstat)`` for each regular file in the vault.
 
-        Fd-relative from the root fd, one ``O_DIRECTORY | O_NOFOLLOW`` open per
-        level, so no component is ever a followed symlink. ``dir_fd`` is the
-        directory the file was listed in; it is valid until the generator is
-        advanced. One fd per directory level is held open.
+        Depth-first from the root fd. Every folder is opened relative to an open
+        ancestor with one ``O_DIRECTORY | O_NOFOLLOW`` open per component, so no
+        component is ever a followed symlink. Folders on the current path keep
+        their fds up to ``_MAX_DIR_FDS``; deeper trees evict the shallowest and
+        reopen an evicted folder only to visit its next subfolder, so a deep tree
+        cannot exhaust RLIMIT_NOFILE. ``dir_fd`` is the folder the file was listed
+        in; it is valid until the generator is advanced.
         """
         try:
             root_fd = os.open(self._root, _DIR_FLAGS)
@@ -596,35 +694,33 @@ class LinkIndex:
             if not isinstance(exc, FileNotFoundError):
                 logger.warning("cannot open the vault root: %s", exc.strerror)
             return
-        stack = [(root_fd, "", self._list(root_fd, ""))]
+        path = [_Folder((), root_fd)]
         try:
-            while stack:
-                fd, prefix, pending = stack[-1]
-                if not pending:
-                    stack.pop()
-                    os.close(fd)
+            yield from self._files(path[0])
+            while path:
+                top = path[-1]
+                if not top.subfolders:
+                    path.pop()
+                    if top.fd is not None and top.fd != root_fd:
+                        os.close(top.fd)
                     continue
-                entry = pending.pop()
-                name = entry.name
-                rel = prefix + name
-                try:
-                    # d_type only: the O_NOFOLLOW open below is the actual check.
-                    if entry.is_dir(follow_symlinks=False):
-                        child = self._open_dir(fd, name, rel)
-                        if child is not None:
-                            stack.append((child, rel + "/", self._list(child, rel)))
-                        continue
-                    info = entry.stat(follow_symlinks=False)  # fstatat, no follow
-                except FileNotFoundError:
-                    continue  # removed by sync since the listing
-                except OSError as exc:
-                    logger.warning("cannot stat %s: %s", rel, exc.strerror)
+                name = top.subfolders.pop()
+                parent = self._reopen(path)
+                if parent is None:
+                    top.subfolders.clear()  # replaced or removed: skip its subtree
                     continue
-                if stat.S_ISREG(info.st_mode):  # not symlinks, FIFOs, sockets
-                    yield fd, name, rel, info
+                parts = (*top.parts, name)
+                fd = self._open_dir(parent, name, "/".join(parts))
+                if fd is None:
+                    continue
+                path.append(_Folder(parts, fd))
+                self._evict(path)
+                yield from self._files(path[-1])
         finally:
-            for fd, _, _ in stack:
-                os.close(fd)
+            for folder in path:
+                if folder.fd is not None and folder.fd != root_fd:
+                    os.close(folder.fd)
+            os.close(root_fd)
 
     def _scan(self) -> bool:
         seen: set[str] = set()
@@ -940,34 +1036,8 @@ class LinkIndex:
         the move: new full text}`` for each note whose text must change. Nothing
         is written; the caller performs the move and the writes.
         """
-        old = _clean_path(old_path)
-        new = _clean_path(new_path)
         with self._lock:
-            self.refresh()
-            moves = self._plan_moves(old, new)
-            if not moves:
-                return {}
-            post = _Resolver(moves.get(p, p) for p in self._entries)
-            result: dict[str, str] = {}
-            for src, entry in self._entries.items():
-                if entry.text is None:
-                    continue
-                src_post = moves.get(src, src)
-                edits = [
-                    (link.target_start, link.target_end, replacement)
-                    for link in entry.note.links
-                    if (
-                        replacement := self._replacement(
-                            link, src, src_post, moves, post, entry.text
-                        )
-                    )
-                    is not None
-                ]
-                if edits:
-                    updated = _apply_edits(entry.text, edits)
-                    if updated != entry.text:
-                        result[src_post] = updated
-            return result
+            return self._plan(old_path, new_path)[1]
 
     def plan_link_updates_with_hashes(
         self, old_path: str, new_path: str
@@ -979,10 +1049,7 @@ class LinkIndex:
         that changed on disk between planning and writing.
         """
         with self._lock:  # no refresh can happen between the plan and the hashes
-            plan = self.plan_link_updates(old_path, new_path)
-            if not plan:
-                return plan, {}
-            moves = self._plan_moves(_clean_path(old_path), _clean_path(new_path))
+            moves, plan = self._plan(old_path, new_path)
             before = {post: pre for pre, post in moves.items()}
             hashes = {
                 path: hashlib.sha256(
@@ -991,6 +1058,73 @@ class LinkIndex:
                 for path in plan
             }
             return plan, hashes
+
+    def destination_on_disk(self, path: str) -> str:
+        """``path`` spelled as a move will create it on disk.
+
+        Existing parent folders take their on-disk names (see ``_disk_name``); the
+        first missing folder and everything after it, and the final name, keep the
+        caller's spelling (the final name stays as given so that a case-only
+        rename still renames). Planning against this spelling keeps plan keys
+        equal to the moved path and links inside one folder free of ``../``
+        detours. Raises ValueError for an invalid or ambiguous path.
+        """
+        parts = _clean_path(path).split("/")
+        names = parts[:-1]
+        if not names:
+            return parts[-1]
+        try:
+            fd = os.open(self._root, _DIR_FLAGS)
+        except OSError:
+            return "/".join(parts)  # Vault reports the problem when it moves
+        try:
+            for depth, part in enumerate(parts[:-1]):
+                rel = "/".join(names[:depth])
+                listing = [e.name for e in self._list(fd, rel)]
+                name = _disk_name(fd, part, listing, path)
+                if name is None:
+                    break
+                names[depth] = name
+                child = self._open_dir(fd, name, "/".join(names[: depth + 1]))
+                if child is None:
+                    break
+                os.close(fd)
+                fd = child
+        finally:
+            os.close(fd)
+        return "/".join([*names, parts[-1]])
+
+    def _plan(
+        self, old_path: str, new_path: str
+    ) -> tuple[dict[str, str], dict[str, str]]:
+        """(moves, plan) for ``plan_link_updates``; the caller holds the lock."""
+        old = _clean_path(old_path)
+        new = self.destination_on_disk(new_path)
+        self.refresh()
+        moves = self._plan_moves(old, new)
+        if not moves:
+            return moves, {}
+        post = _Resolver(moves.get(p, p) for p in self._entries)
+        result: dict[str, str] = {}
+        for src, entry in self._entries.items():
+            if entry.text is None:
+                continue
+            src_post = moves.get(src, src)
+            edits = [
+                (link.target_start, link.target_end, replacement)
+                for link in entry.note.links
+                if (
+                    replacement := self._replacement(
+                        link, src, src_post, moves, post, entry.text
+                    )
+                )
+                is not None
+            ]
+            if edits:
+                updated = _apply_edits(entry.text, edits)
+                if updated != entry.text:
+                    result[src_post] = updated
+        return moves, result
 
     def _on_disk(self, path: str) -> str:
         """The indexed (on-disk) spelling of a file or directory ``path``.

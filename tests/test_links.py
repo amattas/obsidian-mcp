@@ -1,5 +1,6 @@
 import hashlib
 import os
+import unicodedata
 from pathlib import Path
 
 import pytest
@@ -17,6 +18,10 @@ def make_vault(root: Path, files: dict[str, str | bytes]) -> Path:
         else:
             path.write_text(content, encoding="utf-8")
     return root
+
+
+def nfc(text: str) -> str:
+    return unicodedata.normalize("NFC", text)
 
 
 def case_insensitive(directory: Path) -> bool:
@@ -312,15 +317,20 @@ class _Listing(list):
         return None
 
 
-@pytest.mark.parametrize("swap_after", ["listing", "walk"])
+@pytest.mark.parametrize("swap_after", ["listing", "walk", "eviction"])
 def test_index_never_follows_a_directory_swapped_for_a_symlink(
     tmp_path, monkeypatch, swap_after
 ):
     # The parent directory of an indexed note becomes a symlink to an outside
     # directory after it was listed: right after the vault root was listed
-    # ("listing"), or after the walk reached the note, before it is read ("walk").
-    outside = make_vault(tmp_path / "outside", {"note.md": "OUTSIDE_SECRET #leak"})
-    vault = make_vault(tmp_path / "vault", {"sub/note.md": "inside"})
+    # ("listing"), after the walk reached the note, before it is read ("walk"), or
+    # while its fd was evicted, before it is reopened to visit "z" ("eviction").
+    secret = "OUTSIDE_SECRET #leak"
+    outside = make_vault(tmp_path / "outside", {"note.md": secret, "z/note.md": secret})
+    vault = make_vault(
+        tmp_path / "vault",
+        {"sub/note.md": "inside", "sub/a/x.md": "", "sub/z/note.md": "inside"},
+    )
     swapped: list[bool] = []
 
     def swap() -> None:
@@ -339,6 +349,17 @@ def test_index_never_follows_a_directory_swapped_for_a_symlink(
             return listing
 
         monkeypatch.setattr(os, "scandir", scandir_then_swap)
+    elif swap_after == "eviction":
+        # Root + sub + a exceeds 2, so sub's fd is evicted while "a" is scanned.
+        monkeypatch.setattr(links, "_MAX_DIR_FDS", 2)
+        real_reopen = LinkIndex._reopen
+
+        def swap_then_reopen(self, path):
+            if path[-1].fd is None:
+                swap()
+            return real_reopen(self, path)
+
+        monkeypatch.setattr(LinkIndex, "_reopen", swap_then_reopen)
     else:
         real_load = LinkIndex._load
 
@@ -354,6 +375,35 @@ def test_index_never_follows_a_directory_swapped_for_a_symlink(
         assert index.search("OUTSIDE_SECRET", "content") == []
         assert index.tags() == []
     assert swapped
+
+
+def test_scan_holds_a_bounded_number_of_directory_fds(tmp_path, monkeypatch):
+    # One fd per directory level would hit RLIMIT_NOFILE on a deep folder chain and
+    # silently drop its notes. A sibling "s" after "d" at every level makes the scan
+    # come back to evicted ancestors and reopen them.
+    files = {"/".join(["d"] * level + ["s", "n.md"]): "#deep" for level in range(40)}
+    index = LinkIndex(make_vault(tmp_path, files))
+    monkeypatch.setattr(links, "_MAX_DIR_FDS", 4)
+    held: set[int] = set()
+    peak = [0]
+    real_open, real_close = os.open, os.close
+
+    def tracking_open(path, flags, *args, **kwargs):
+        fd = real_open(path, flags, *args, **kwargs)
+        if flags & os.O_DIRECTORY:
+            held.add(fd)
+            peak[0] = max(peak[0], len(held))
+        return fd
+
+    def tracking_close(fd):
+        held.discard(fd)
+        real_close(fd)
+
+    monkeypatch.setattr(os, "open", tracking_open)
+    monkeypatch.setattr(os, "close", tracking_close)
+    assert index.notes_with_tag("deep") == sorted(files)
+    assert peak[0] <= 4 + 2  # the cap, plus two transient opens while reopening
+    assert not held
 
 
 def test_refresh_is_incremental(tmp_path, monkeypatch):
@@ -590,6 +640,19 @@ def test_caller_paths_are_not_whitespace_trimmed(tmp_path):
             {"n.md": "[[x]]"},
             id="nfd-on-disk-nfc-argument",
         ),
+        pytest.param(
+            {
+                "résumé/sib.md": "[t](../top.md)",
+                "top.md": "[s](./résumé/sib.md)",
+            },
+            "top.md",
+            "résumé/top.md",  # NFC; the existing folder is NFD on disk
+            {
+                "résumé/sib.md": "[t](top.md)",
+                "résumé/top.md": "[s](./sib.md)",
+            },
+            id="destination-folder-nfd-on-disk",
+        ),
     ],
 )
 def test_plan_link_updates(tmp_path, files, old, new, expected):
@@ -598,9 +661,12 @@ def test_plan_link_updates(tmp_path, files, old, new, expected):
 
     # The hashed variant returns the same plan plus, per planned note, the SHA-256 of
     # the text the rewrite was computed from (moved notes: their pre-move text).
+    # Plan keys use on-disk names, so compare with `new` segment-wise, up to NFC.
     def pre_move(path: str) -> str:
-        if path == new or path.startswith(new + "/"):
-            return old + path[len(new) :]
+        depth = new.count("/") + 1
+        parts = path.split("/")
+        if nfc("/".join(parts[:depth])) == nfc(new):
+            return "/".join([old, *parts[depth:]])
         return path
 
     plan, hashes = index.plan_link_updates_with_hashes(old, new)
@@ -627,10 +693,20 @@ def test_plan_link_updates_rejects_invalid_moves(tmp_path, old, new, error):
         index.plan_link_updates(old, new)
 
 
-def test_plan_link_updates_refuses_to_guess_an_ambiguous_source(tmp_path):
+def test_plan_link_updates_on_a_case_sensitive_filesystem(tmp_path):
     if case_insensitive(tmp_path):
         pytest.skip("needs a case-sensitive filesystem")
-    index = LinkIndex(make_vault(tmp_path, {"Note.md": "", "note.md": "[[Note]]"}))
+    files = {
+        "Note.md": "",
+        "note.md": "[[Note]]",
+        "Docs/sib.md": "[t](../top.md)",
+        "top.md": "",
+    }
+    index = LinkIndex(make_vault(tmp_path, files))
     with pytest.raises(ValueError, match="ambiguous"):
         index.plan_link_updates("NOTE.md", "x.md")
     assert index.plan_link_updates("Note.md", "x.md") == {"note.md": "[[x]]"}
+    # "DOCS" is a new folder here, not "Docs": the destination is not case-folded.
+    assert index.plan_link_updates("top.md", "DOCS/top.md") == {
+        "Docs/sib.md": "[t](../DOCS/top.md)"
+    }

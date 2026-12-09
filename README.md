@@ -173,7 +173,7 @@ To run sync locally, install the pinned CLI with `npm ci` (the repository's `.np
 ## Security notes
 
 - **Secrets at rest**: the `ob` state directory holds the account token and the derived vault encryption key. On the deployment they live on the `/data` volume; anyone who can read that volume can read the vault. Protect it like the passwords themselves.
-- **Key in the URL**: the API key and its hash are part of the endpoint path. Use HTTPS only, keep access logs off (the server disables uvicorn's access log and redacts the key and hash from uvicorn's loggers), and make sure proxies in front do not log paths.
+- **Key in the URL**: the API key and its hash are part of the endpoint path. Use HTTPS only, keep access logs off (the server disables uvicorn's access log; if it is turned on, uvicorn's loggers show every path under `/app/` except `/app/health` as `/app/[REDACTED]`, whatever its encoding, case or correctness, and mask the exact key and hash anywhere else), and make sure proxies in front do not log paths.
 - **Credentials in the pod**: the account and vault passwords come from the environment (on GKE: 1Password, then GCP Secret Manager, then an ExternalSecret) and reach `ob` on stdin. Only the email and the short-lived TOTP code appear in the process list during login.
 - **One sync client per device**: do not run the Obsidian desktop app's Sync and headless sync on the same device; they would sync the same files against each other.
 - **Tool access is full read/write** to the vault (dot-folders excepted). Treat the endpoint URL as a credential.

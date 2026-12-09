@@ -5,8 +5,10 @@ import importlib.util
 import logging
 import threading
 import time
+import urllib.parse
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
+from http import HTTPStatus
 from pathlib import Path
 from typing import Any
 
@@ -16,6 +18,7 @@ from fastapi import FastAPI
 from starlette.testclient import TestClient
 from uvicorn.logging import TRACE_LOG_LEVEL, AccessFormatter, DefaultFormatter
 from uvicorn.middleware.message_logger import MessageLoggerMiddleware
+from uvicorn.protocols.utils import get_client_addr, get_path_with_query_string
 
 from src import server, server_remote
 from src.services.sync import SyncState
@@ -348,23 +351,81 @@ def test_lifespan_starts_and_stops_supervisor() -> None:
     assert (supervisor.started, supervisor.stopped) == (1, 1)
 
 
-def test_key_and_hash_never_logged(caplog: pytest.LogCaptureFixture) -> None:
+class UvicornAccessLog:
+    """Logs each request exactly as uvicorn's HTTP protocols do (`--access-log`)."""
+
+    def __init__(self, app: Any) -> None:
+        self.app = app
+
+    async def __call__(self, scope: Any, receive: Any, send: Any) -> None:
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+
+        async def send_and_log(message: Any) -> None:
+            if message["type"] == "http.response.start":
+                logging.getLogger("uvicorn.access").info(
+                    '%s - "%s %s HTTP/%s" %d',
+                    get_client_addr(scope),
+                    scope["method"],
+                    get_path_with_query_string(scope),  # the raw, still-encoded path
+                    scope["http_version"],
+                    message["status"],
+                )
+            await send(message)
+
+        await self.app(scope, receive, send_and_log)
+
+
+def _encoded(text: str, upper: bool = False) -> str:
+    return "".join(f"%{b:02X}" if upper else f"%{b:02x}" for b in text.encode())
+
+
+@pytest.mark.parametrize(
+    ("path", "status", "logged"),
+    [
+        (MCP_PATH, 200, "/app/[REDACTED]"),
+        (f"/app/%74{KEY[1:]}/{HASH}/mcp", 200, "/app/[REDACTED]"),  # 1 char encoded
+        (f"/app/{_encoded(KEY)}/{HASH}/mcp", 200, "/app/[REDACTED]"),
+        (f"/app/{KEY}/{_encoded(HASH, upper=True)}/mcp", 200, "/app/[REDACTED]"),
+        (f"/app%2F{KEY}%2f{HASH}/mcp", 200, "/app/[REDACTED]"),  # encoded slashes
+        (f"/%61pp/{KEY}/{HASH}/mcp", 200, "/app/[REDACTED]"),  # encoded "app"
+        (f"/app/{KEY}/{HASH.upper()}/mcp", 404, "/app/[REDACTED]"),
+        (f"/app/{KEY.upper()}/{HASH}/mcp", 404, "/app/[REDACTED]"),
+        (f"/app/{KEY[:-1]}/{HASH}/mcp", 404, "/app/[REDACTED]"),
+        (f"/app/{KEY}/{HASH[:-1]}/mcp", 404, "/app/[REDACTED]"),  # 63 characters
+        (f"/app/{KEY}/{'0' * 64}/mcp", 404, "/app/[REDACTED]"),
+        (f"/app/{KEY}/{HASH}", 404, "/app/[REDACTED]"),
+        ("/app/health", 405, "/app/health"),  # stays readable
+    ],
+    ids=[
+        "exact",
+        "key_partly_encoded",
+        "key_fully_encoded",
+        "hash_encoded_upper_hex",
+        "slashes_encoded",
+        "app_encoded",
+        "hash_uppercase",
+        "key_uppercase",
+        "key_truncated",
+        "hash_63_chars",
+        "hash_wrong",
+        "prefix_only",
+        "health",
+    ],
+)
+def test_key_and_hash_never_logged(
+    caplog: pytest.LogCaptureFixture, path: str, status: int, logged: str
+) -> None:
     caplog.set_level(logging.INFO)
     caplog.set_level(TRACE_LOG_LEVEL, logger="uvicorn.asgi")  # --log-level trace
     supervisor = FakeSupervisor()
     app = server_remote.create_app(KEY, SALT, supervisor_factory=lambda: supervisor)
-    # uvicorn wraps the app in this middleware at --log-level trace; it logs the scope
-    traced = MessageLoggerMiddleware(app)  # type: ignore[arg-type]
+    # uvicorn's own wrapping: MessageLoggerMiddleware at --log-level trace logs the
+    # scope (path and raw_path bytes); the protocol writes the access line.
+    traced = MessageLoggerMiddleware(UvicornAccessLog(app))  # type: ignore[arg-type]
     with TestClient(traced, raise_server_exceptions=False) as client:
-        client.post(MCP_PATH, json=INITIALIZE, headers=MCP_HEADERS)
-        client.post(f"/app/{KEY}/{'0' * 64}/mcp")  # right key, wrong hash
-        client.post(f"/app/{KEY}/{HASH}")
-        client.get("/app/health")
-        # uvicorn's access logger (enabled by default under the uvicorn CLI), called
-        # exactly as uvicorn's HTTP protocols call it
-        logging.getLogger("uvicorn.access").info(
-            '%s - "%s %s HTTP/%s" %d', "10.0.0.1:1", "POST", MCP_PATH, "1.1", 200
-        )
+        response = client.post(path, json=INITIALIZE, headers=MCP_HEADERS)
         try:
             raise RuntimeError(f"failed on {MCP_PATH}")
         except RuntimeError:
@@ -380,14 +441,18 @@ def test_key_and_hash_never_logged(caplog: pytest.LogCaptureFixture) -> None:
         if not record.name.startswith("httpx"):
             formatter = access if record.name == "uvicorn.access" else default
             server_side.setdefault(record.name, []).append(formatter.format(record))
+    assert response.status_code == status
     # the capture is live for every uvicorn logger that can carry the path
     assert {"uvicorn.access", "uvicorn.asgi", "uvicorn.error"} <= server_side.keys()
+    phrase = HTTPStatus(status).phrase
     assert server_side["uvicorn.access"] == [
-        '10.0.0.1:1 - "POST /app/[REDACTED]/[REDACTED]/mcp HTTP/1.1" 200 OK'
+        f'testclient:50000 - "POST {logged} HTTP/1.1" {status} {phrase}'
     ]
+    # in any encoding or case, and for near-misses: no run of the key or hash
     for message in [m for messages in server_side.values() for m in messages]:
-        assert KEY not in message
-        assert HASH[:8] not in message
+        plain = urllib.parse.unquote(message).lower()
+        assert KEY[1:-1].lower() not in plain
+        assert HASH[1:9] not in plain
 
 
 def test_service_accessors_are_lazy_singletons(

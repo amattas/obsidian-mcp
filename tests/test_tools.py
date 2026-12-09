@@ -348,6 +348,36 @@ def test_move_repairs_links_to_a_source_spelled_differently(
     assert (root / "a.md").read_text() == "[[renamed]]\n"
 
 
+@pytest.mark.parametrize(
+    ("on_disk", "spelled"),
+    [
+        pytest.param("Docs", "DOCS", id="case"),
+        pytest.param("résumé", "résumé", id="nfd-on-disk"),
+    ],
+)
+def test_move_into_an_existing_folder_spelled_differently(root, on_disk, spelled):
+    write(
+        root,
+        {
+            f"{on_disk}/sib.md": "[t](../top.md)\n",
+            "top.md": f"[s](./{on_disk}/sib.md)\n",
+        },
+    )
+    try:  # runtime probe: APFS (or Vault) resolves this spelling to the folder
+        server.get_vault().stat(spelled)
+    except vault_module.VaultError:
+        pytest.skip("the filesystem does not resolve this spelling to the folder")
+    result = server.move_path("top.md", f"{spelled}/top.md")
+    # Plan keys, links_updated and the moved path all use the on-disk folder name,
+    # and links between the two notes in that folder take no detour through "..".
+    assert result["ok"] is True
+    assert result["path"] == f"{on_disk}/top.md"
+    assert result["links_updated"] == [f"{on_disk}/sib.md", f"{on_disk}/top.md"]
+    assert result["links_skipped"] == []
+    assert (root / on_disk / "sib.md").read_text() == "[t](top.md)\n"
+    assert (root / on_disk / "top.md").read_text() == "[s](./sib.md)\n"
+
+
 def test_move_empty_directory(root):
     (root / "Empty").mkdir()
     result = server.move_path("Empty", "Renamed")

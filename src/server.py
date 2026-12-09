@@ -471,6 +471,7 @@ def move_path(
 ) -> dict[str, Any]:
     def op() -> dict[str, Any]:
         vault = get_vault()
+        target = destination
         plan: dict[str, str] = {}
         hashes: dict[str, str] = {}
         if update_links:
@@ -480,17 +481,21 @@ def move_path(
             # still gets its links repaired.
             source_type = vault.stat(source)["type"]
             _require_free_destination(vault, source, destination)
+            index = get_link_index()
+            # Move to, and plan against, one spelling: existing destination folders
+            # by their on-disk names. Vault keeps the caller's spelling where APFS
+            # resolves it, which would split plan keys from the moved path and
+            # route links within one folder through "..".
+            target = index.destination_on_disk(destination)
             try:
-                plan, hashes = get_link_index().plan_link_updates_with_hashes(
-                    source, destination
-                )
+                plan, hashes = index.plan_link_updates_with_hashes(source, target)
             except NoteNotFoundError:
                 # Only a folder with no files under it (nothing indexed) has no
                 # links to fix. A file the index cannot find would leave its links
                 # dangling: fail before moving anything.
                 if source_type != "directory":
                     raise
-        moved = vault.move(source, destination)  # on failure nothing is rewritten
+        moved = vault.move(source, target)  # on failure nothing is rewritten
 
         updated: list[str] = []
         skipped: list[dict[str, str]] = []

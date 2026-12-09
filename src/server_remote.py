@@ -8,6 +8,7 @@ import asyncio
 import hashlib
 import logging
 import os
+import re
 import urllib.parse
 from collections.abc import AsyncIterator, Callable, Mapping
 from contextlib import asynccontextmanager
@@ -77,46 +78,92 @@ def validate_api_key(api_key: str) -> None:
         )
 
 
+_REDACTED = "[REDACTED]"
+# "/app/" and the rest of the line, unless that is exactly the public health path
+# or already redacted. Matched on the text and on its percent-decoded form: the
+# access line prints the raw path, in which a client may encode any character
+# (uvicorn decodes it before routing, so an encoded key still authenticates).
+_APP_PATH = re.compile(
+    r"""/app/(?!health(?![^\s'"])|\[REDACTED\])[^\r\n]*""", re.IGNORECASE
+)
+_APP_PATH_REDACTED = f"/app/{_REDACTED}"
+
+
 class _SecretRedactingFilter(logging.Filter):
     """Masks the path secrets in records of uvicorn's own loggers.
 
-    uvicorn's access log (on by default under the `uvicorn` CLI) prints the request
-    path, which carries the key and hash; at `--log-level trace` the `uvicorn.asgi`
-    logger prints the whole scope; error tracebacks can include the path too.
+    uvicorn's access log (on by default under the `uvicorn` CLI) prints the raw
+    request path, which carries the key and hash; at `--log-level trace` the
+    `uvicorn.asgi` logger prints the whole scope (`path`, `raw_path`); error
+    tracebacks can include the path too.
+
+    Two layers: structurally, whatever follows `/app/` in any encoding or case is
+    replaced (so near-misses such as a truncated key or an uppercased hash are
+    hidden too; `/app/health` stays readable); then the exact key and hash are
+    masked case-insensitively anywhere else (headers, exception text).
 
     Redaction happens inside `msg` and each argument, keeping `args` a tuple (or
     mapping) of the same arity: uvicorn's AccessFormatter unpacks it into
-    client/method/path/version/status. Only if a secret survives that (split across
-    arguments, or produced by a `%r` repr) is the record flattened to its redacted
-    message.
+    client/method/path/version/status. Only if something survives that (split
+    across arguments, or produced by a `%r` repr) is the record flattened to its
+    redacted message.
     """
 
     def __init__(self) -> None:
         super().__init__()
         self._secrets: set[str] = set()
+        self._secret_pattern: re.Pattern[str] | None = None
 
     def add(self, *values: str) -> None:
         self._secrets.update(value for value in values if value)
+        alternatives = sorted(self._secrets, key=len, reverse=True)
+        self._secret_pattern = re.compile(
+            "|".join(re.escape(value) for value in alternatives), re.IGNORECASE
+        )
 
-    def _redact(self, text: str) -> str:
-        for secret in sorted(self._secrets, key=len, reverse=True):
-            text = text.replace(secret, "[REDACTED]")
+    def _mask(self, text: str) -> str:
+        text = _APP_PATH.sub(_APP_PATH_REDACTED, text)
+        if self._secret_pattern is not None:
+            text = self._secret_pattern.sub(_REDACTED, text)
         return text
 
-    def _leaks(self, text: str) -> bool:
-        return any(secret in text for secret in self._secrets)
+    def _dirty(self, text: str) -> bool:
+        """Whether text, as written or percent-decoded, still needs masking."""
+        for form in (text, urllib.parse.unquote(text)):
+            if _APP_PATH.search(form) or (
+                self._secret_pattern is not None and self._secret_pattern.search(form)
+            ):
+                return True
+        return False
+
+    def _scrub(self, text: str) -> str:
+        if not _APP_PATH.search(text):
+            decoded = urllib.parse.unquote(text)
+            if _APP_PATH.search(decoded):  # e.g. "/app%2Fkey%2Fhash" or "/%61pp/"
+                text = decoded
+        text = self._mask(text)
+        if self._dirty(text):  # an encoded form is still left: mask the decoded text
+            text = self._mask(urllib.parse.unquote(text))
+        return text
 
     def _redact_arg(self, value: object) -> object:
         if isinstance(value, str):
-            return self._redact(value)
+            return self._scrub(value)
+        if isinstance(value, bytes):  # e.g. raw_path in the scope
+            text = value.decode("latin-1")
+            scrubbed = self._scrub(text)
+            return value if scrubbed == text else scrubbed.encode("utf-8", "replace")
         # Numbers stay numbers so %d/%f keep working; filter()'s final check applies.
         if value is None or isinstance(value, (int, float)):
             return value
+        if isinstance(value, Mapping):  # e.g. the scope dict logged by uvicorn.asgi
+            return {key: self._redact_arg(item) for key, item in value.items()}
         try:
-            text = str(value)  # e.g. the scope dict logged by uvicorn.asgi
+            text = str(value)
         except Exception:  # an unprintable arg: the final check below decides
             return value
-        return self._redact(text) if self._leaks(text) else value
+        scrubbed = self._scrub(text)
+        return value if scrubbed == text else scrubbed
 
     def filter(self, record: logging.LogRecord) -> bool:
         if not self._secrets:
@@ -125,25 +172,26 @@ class _SecretRedactingFilter(logging.Filter):
             message = record.getMessage()
         except Exception:  # malformed record: let the handler report it
             return True
-        if self._leaks(message):
+        if self._dirty(message):
             if isinstance(record.msg, str):
-                record.msg = self._redact(record.msg)
+                # The format string is never percent-decoded: "%de" is a placeholder.
+                record.msg = self._mask(record.msg)
             args = record.args
             if isinstance(args, tuple):
                 record.args = tuple(self._redact_arg(arg) for arg in args)
             elif isinstance(args, Mapping):
                 record.args = {key: self._redact_arg(v) for key, v in args.items()}
             try:
-                leaked = self._leaks(record.getMessage())
+                leaked = self._dirty(record.getMessage())
             except Exception:  # a redacted arg no longer fits its placeholder
                 leaked = True
             if leaked:
-                record.msg, record.args = self._redact(message), ()
+                record.msg, record.args = self._scrub(message), ()
         if record.exc_info:
             text = record.exc_text or logging.Formatter().formatException(
                 record.exc_info
             )
-            redacted = self._redact(text)
+            redacted = self._scrub(text)
             if redacted != text:
                 record.exc_text, record.exc_info = redacted, None
         return True
@@ -294,9 +342,8 @@ def create_app(
         else:
             logger.warning("No MD5_SALT configured - using unsalted hash")
         api_key_hash = compute_api_key_hash(api_key, md5_salt)
-        _install_log_redaction(
-            api_key, urllib.parse.quote(api_key, safe=""), api_key_hash
-        )
+        # Encoded spellings need no entry: the filter also checks decoded text.
+        _install_log_redaction(api_key, api_key_hash)
         mount_path = f"/app/{api_key}/{api_key_hash}"
     else:
         # Use simple unauthenticated mode if no API key is set

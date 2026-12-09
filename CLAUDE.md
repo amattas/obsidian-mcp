@@ -55,9 +55,9 @@ Run locally without sync: `VAULT_PATH=... OBSIDIAN_SYNC_ENABLED=false MCP_API_KE
 ## Gotchas
 
 1. **Single-file pytest runs fail the coverage floor** (`--cov` and `fail_under = 80` come from `pyproject.toml`). Run the full suite, or add `--no-cov` for a quick focused run.
-2. **`move_path` ordering**: link rewrites are planned with `LinkIndex.plan_link_updates_with_hashes` *before* `Vault.move`, then written with `expected_sha256` set to the planning-time hash, so a note that sync changed in between is skipped (`links_skipped`), not clobbered. Plan keys are post-move paths.
+2. **`move_path` ordering**: link rewrites are planned with `LinkIndex.plan_link_updates_with_hashes` *before* `Vault.move`, then written with `expected_sha256` set to the planning-time hash, so a note that sync changed in between is skipped (`links_skipped`), not clobbered. Plan keys are post-move paths; `move_path` first maps the destination's existing folders to their on-disk names (`LinkIndex.destination_on_disk`) and passes that one string to both the plan and `Vault.move`.
 3. **Dot paths are invisible**: `.obsidian`, `.trash` and the vault's temp files are refused by `Vault` and skipped by `LinkIndex`; `ob` ignores them too. `delete_path` is the only writer into `.trash`.
-4. **`LinkIndex` rescans on every query** by `(mtime_ns, size)`; there is no watcher and no cache to invalidate. The scan is fd-relative (`O_DIRECTORY|O_NOFOLLOW` per component, like `Vault`) and skips symlinks.
+4. **`LinkIndex` rescans on every query** by `(mtime_ns, size)`; there is no watcher and no cache to invalidate. The scan is fd-relative (`O_DIRECTORY|O_NOFOLLOW` per component, like `Vault`) and skips symlinks; it holds at most 32 directory fds, reopening evicted folders the same way.
 5. **`MD5_SALT` is a misnomer**: the auth hash is SHA-256 (`server_remote.compute_api_key_hash`, `scripts/verify_auth.py`).
 6. **`ob sync` needs `better-sqlite3`'s native addon**, whose install script `.npmrc` disables. Do not re-enable scripts globally.
 7. **npm**: no `npx`; `.npmrc` enforces a release-age cooldown and `ignore-scripts`. Never override them.
