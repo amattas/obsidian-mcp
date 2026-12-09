@@ -15,7 +15,7 @@ Recorded decisions for obsidian-mcp. Treat as final.
 
 ## Live sync test (2026-12-09)
 
-Run against a real Obsidian Sync vault with the `obsidian-mcp:dev` image (arm64, read-only root, uid 1000, all capabilities dropped), after an interactive `ob login` and `ob sync-setup` on the volume; the server ran with `OBSIDIAN_SYNC_ENABLED=true` and no credentials in its environment. Confirms the `[live]` items below except the unattended login:
+Run against a real Obsidian Sync vault with the `obsidian-mcp:dev` image (arm64, read-only root, uid 1000, all capabilities dropped), after an interactive `ob login` and `ob sync-setup` on the volume; the server ran with `OBSIDIAN_SYNC_ENABLED=true` and no credentials in its environment. Confirms the `[live]` items below:
 
 - A linked, logged-in volume needs no credentials: the supervisor went straight to `running` (0 restarts).
 - Linux inotify sees the vault writer's rename/hard-link publishes: each MCP write was uploaded about 1 s later (a rewrite of an already-uploading file about 9 s later). No `.obsidian-mcp-*.tmp` name ever appeared in `sync.log`.
@@ -24,7 +24,14 @@ Run against a real Obsidian Sync vault with the `obsidian-mcp:dev` image (arm64,
 - `docker stop`: `ob` logged "Received signal to shut down", the supervisor went `running -> stopped`, the container exited in under 1 s with code 143, no orphan processes.
 - Works with a read-only root filesystem (`/data` and `/tmp` writable).
 
-Not covered: the unattended bootstrap (`ob login` with the password on stdin and `--mfa` from `OBSIDIAN_TOTP_SECRET`, then `sync-setup`), amd64, and a fresh GKE PVC.
+Unattended bootstrap, same day, fresh volume, credentials injected from the 1Password item `Private/Obsidian` with `op run` (fields `username`, `password`, `one-time password` holding a base32 seed, `encryption` holding the vault password):
+
+- `ob login` with the password on stdin and `--mfa` from `OBSIDIAN_TOTP_SECRET` logged in on the first try; the email was redacted in the log line.
+- `ob sync-setup` with the vault password on stdin configured the end-to-end encrypted vault; `stopped -> starting -> bootstrapping -> running` took under 1 s, and the first full sync (1267 files) about 100 s.
+- A container restart on the now-linked volume went `starting -> running` with no second login or setup, and was "Fully synced" within 1 s.
+- `OBSIDIAN_TOTP_SECRET` must be the base32 seed; an `otpauth://` URI is not parsed.
+
+Not covered: amd64 and a fresh GKE PVC.
 
 ## ob CLI findings (obsidian-headless 0.0.14)
 
