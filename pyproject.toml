@@ -34,7 +34,7 @@ dev = [
     "types-PyYAML==6.0.12.20250915",
 ]
 
-# The import package is `src` (the image runs `uvicorn src.server_remote:app`).
+# The import package is `src` (the image runs `python -m src.server_remote`).
 [tool.hatch.build.targets.wheel]
 packages = ["src"]
 

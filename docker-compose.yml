@@ -1,0 +1,34 @@
+# Local run of the image, hardened like the Helm chart (read-only root, /tmp tmpfs,
+# uid 1000, state on the /data volume). Secrets (MCP_API_KEY, MD5_SALT, OBSIDIAN_*)
+# go in a git-ignored .env next to this file; see README "Run with Docker".
+services:
+  obsidian-mcp:
+    build: .
+    image: obsidian-mcp:dev
+    ports:
+      - "127.0.0.1:8080:8080"
+    env_file:
+      - path: .env
+        required: false
+    environment:
+      PORT: "8080"
+      HOME: /data/home
+      XDG_CONFIG_HOME: /data/home/.config
+      VAULT_PATH: /data/vault
+      OBSIDIAN_SYNC_ENABLED: ${OBSIDIAN_SYNC_ENABLED:-false}
+    volumes:
+      - obsidian-data:/data
+    tmpfs:
+      - /tmp
+    read_only: true
+    user: "1000:1000"
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    # 10 s uvicorn graceful + 20 s `ob sync` stop + 5 s kill wait (DECISIONS.md 9)
+    stop_grace_period: 45s
+    restart: unless-stopped
+
+volumes:
+  obsidian-data:

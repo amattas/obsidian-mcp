@@ -22,9 +22,11 @@ src/
 tests/                  # test_<module>.py per module; test_tools.py covers the tool layer
 scripts/verify_auth.py  # endpoint URL calculator
 package.json            # pinned ob CLI (npm, scripts disabled by .npmrc)
+Dockerfile              # runtime image (only better-sqlite3's install step runs)
+docker-compose.yml      # local run, hardened like the chart
 ```
 
-The container image and Helm chart are maintained separately.
+`Dockerfile` (two-stage `python:3.14-slim`, Node 22 + `ob`, tini, uid 1000, read-only-root ready) and `docker-compose.yml` (local run) live at the repo root; the Helm chart is maintained separately.
 
 ## Commands
 

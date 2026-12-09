@@ -2,7 +2,7 @@
 
 A Model Context Protocol (MCP) server that gives an LLM client access to an Obsidian vault: browse the folder tree and the link graph, read notes, make whole-file, line-range and insert edits, create notes and folders, move or rename with link repair, and soft-delete. The server also supervises `ob sync --continuous` (Obsidian's headless sync CLI, npm package `obsidian-headless`), so the vault on disk stays in sync with Obsidian Sync and the user's other devices.
 
-The container image and the Helm chart (GKE, 5Gi RWO volume at `/data`, single replica) are maintained separately from this README.
+The container image is built from the `Dockerfile` in this repository (see [Run with Docker](#run-with-docker)). The Helm chart (GKE, 5Gi RWO volume at `/data`, single replica) is maintained separately.
 
 ## Features
 
@@ -140,7 +140,7 @@ On Linux `ob` uses `$XDG_CONFIG_HOME/obsidian-headless` (else `$HOME/.config/obs
 - `sync/<vaultId>/state.db`: the sync database
 - `sync/<vaultId>/sync.log`: all `ob sync` output, appended and never rotated
 
-In a container set `XDG_CONFIG_HOME=/data/ob-config` so the login and the vault link survive restarts. `ob` matches `--path` against the stored path lexically, so always use the same spelling of `VAULT_PATH`.
+In a container keep `XDG_CONFIG_HOME` on the persistent volume (the image and the chart use `/data/home/.config`) so the login and the vault link survive restarts. `ob` matches `--path` against the stored path lexically, so always use the same spelling of `VAULT_PATH`.
 
 `ob` also writes `.obsidian/` and a lock directory `.obsidian/.sync.lock` inside the vault, and ignores every path with a component starting with `.`. Only one `ob sync` may run per vault.
 
@@ -169,6 +169,18 @@ python scripts/verify_auth.py --api-key dev-key-0123456789 --domain localhost:80
 `python -m src.server` serves the same tools over stdio, without the sync supervisor.
 
 To run sync locally, install the pinned CLI with `npm ci` (the repository's `.npmrc` disables install scripts and enforces a release-age cooldown) and set `OB_PATH=$PWD/node_modules/.bin/ob`. `ob sync` also needs the `better-sqlite3` native addon, whose install script is disabled by that `.npmrc`; build that one package explicitly (`npm rebuild better-sqlite3`) after reviewing it. Without it the supervisor reports `failed` with a clear reason.
+
+## Run with Docker
+
+The `Dockerfile` builds a two-stage `python:3.14-slim` image with Node 22 (the `node` binary from `node:22-slim`) and the pinned `ob` CLI. `ob` is installed with `npm ci` under the repository's `.npmrc` (install scripts off); the only install step that runs is `better-sqlite3`'s (`npm rebuild better-sqlite3 --ignore-scripts=false`, which downloads its prebuilt addon), and the build fails if the addon does not load. The image runs as uid/gid 1000 (`mcp`) under `tini` (PID 1, reaps the `ob` processes), starts `python -m src.server_remote` on port 8080, and needs no writable path except `/data` and `/tmp`, so it runs with a read-only root filesystem. Defaults: `HOME=/data/home`, `XDG_CONFIG_HOME=/data/home/.config`, `VAULT_PATH=/data/vault`; `ob` is on `PATH`.
+
+```bash
+docker build -t obsidian-mcp:dev .
+docker compose up -d      # builds if needed; health at http://127.0.0.1:8080/app/health
+docker compose down       # add -v to delete the data volume (vault and ob state)
+```
+
+`docker-compose.yml` mirrors the chart's hardening (read-only root, `/tmp` tmpfs, uid 1000, all capabilities dropped, named volume at `/data`, 45 s stop grace period). Put `MCP_API_KEY`, `MD5_SALT` and, for sync, `OBSIDIAN_SYNC_ENABLED=true` plus the `OBSIDIAN_*` variables in a git-ignored `.env` next to it; sync is off by default and, without `MCP_API_KEY`, the endpoint is unauthenticated (the port is bound to 127.0.0.1 only).
 
 ## Security notes
 
