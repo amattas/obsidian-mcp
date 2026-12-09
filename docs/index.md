@@ -1,0 +1,36 @@
+# Obsidian MCP Server
+
+Obsidian MCP is a Model Context Protocol (MCP) server for one Obsidian vault. It lets an MCP client browse the folder tree and the link graph, read notes, edit them (whole file, line range, insert), create notes and folders, move or rename with link repair, and soft-delete.
+
+The HTTP server also supervises `ob sync --continuous` (Obsidian's headless sync CLI, the npm package `obsidian-headless`, pinned in `package.json`), so the vault on disk stays in sync with Obsidian Sync and your other devices.
+
+Use this documentation to:
+
+- Run the server locally or in Docker, and link it to your Obsidian Sync vault
+- Configure environment variables, authentication and sync
+- See what each of the 17 tools does and how to edit safely
+- Understand the security model and the known limits
+
+## Features
+
+- **Navigation**: folder listings, a compact tree of the whole vault, search by name or alias, content or tag.
+- **Link graph**: outgoing links and backlinks resolved the way Obsidian resolves them, graph neighborhoods, tag counts.
+- **Safe editing**: every read returns the file's SHA-256; edits accept it as `expected_sha256` and fail with `conflict` instead of overwriting a change made by sync.
+- **Atomic writes**: a dot-prefixed temp file in the same folder, fsync, rename. The sync watcher never sees a half-written note.
+- **Move with link repair**: wikilinks and Markdown links in other notes, and relative links inside moved notes, are rewritten.
+- **Soft delete**: deleted items go to the vault's `.trash/`, recoverable in Obsidian.
+- **Confinement**: paths are vault-relative. `..`, absolute paths, symlinks and dot-folders (`.obsidian`, `.trash`) are refused.
+- **HTTP API** with dual-factor path authentication.
+
+## Out of scope
+
+Binary attachment upload and editing, Obsidian Publish, and editing `.obsidian` configuration.
+
+## Where to go next
+
+- [Getting Started](getting-started.md): Docker, first-time login, local development
+- [Configuration](configuration.md): environment variables, authentication, sync, security notes
+- [MCP Tools](tools.md): the 17 tools, the edit protocol, error codes
+- [API Reference](api.md): generated from the docstrings in `src/`
+
+Design decisions and findings about the `ob` CLI are recorded in `DECISIONS.md` in the repository root. Conventions for contributors are in `CLAUDE.md`.

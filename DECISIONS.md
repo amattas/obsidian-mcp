@@ -24,7 +24,7 @@ Run against a real Obsidian Sync vault with the `obsidian-mcp:dev` image (arm64,
 - `docker stop`: `ob` logged "Received signal to shut down", the supervisor went `running -> stopped`, the container exited in under 1 s with code 143, no orphan processes.
 - Works with a read-only root filesystem (`/data` and `/tmp` writable).
 
-Unattended bootstrap, same day, fresh volume, credentials injected from the 1Password item `Private/Obsidian` with `op run` (fields `username`, `password`, `one-time password` holding a base32 seed, `encryption` holding the vault password):
+Unattended bootstrap, same day, fresh volume, credentials injected from a 1Password login item with `op run` (fields `username`, `password`, `one-time password` holding a base32 seed, `encryption` holding the vault password):
 
 - `ob login` with the password on stdin and `--mfa` from `OBSIDIAN_TOTP_SECRET` logged in on the first try; the email was redacted in the log line.
 - `ob sync-setup` with the vault password on stdin configured the end-to-end encrypted vault; `stopped -> starting -> bootstrapping -> running` took under 1 s, and the first full sync (1267 files) about 100 s.

@@ -1,0 +1,119 @@
+# Configuration
+
+The server reads the environment, plus `.env` and `.env.local` in the working directory and in `src/` (existing environment variables win).
+
+## Server
+
+| Variable | Default | Description |
+|---|---|---|
+| `MCP_API_KEY` | unset (unauthenticated) | API key in the endpoint path |
+| `MD5_SALT` | empty | Salt prepended to the key before SHA-256 hashing |
+| `HOST` | `0.0.0.0` | Bind address |
+| `PORT` | `8080` | Listen port |
+| `DEBUG` | `false` | `true` enables debug logging |
+| `VAULT_PATH` | required | Vault directory; created (mode 0700) if missing |
+| `MAX_FILE_BYTES` | `2000000` | Largest file read, written or indexed, in bytes |
+
+## Obsidian Sync
+
+| Variable | Default | Description |
+|---|---|---|
+| `OBSIDIAN_SYNC_ENABLED` | `true` | `false` runs the server without `ob sync` |
+| `OB_PATH` | `ob` | Path to the `ob` executable |
+| `OBSIDIAN_VAULT` | unset | Remote vault name or id; required until the vault directory is linked |
+| `OBSIDIAN_DEVICE_NAME` | `obsidian-mcp` | Device name shown in Obsidian Sync (`ob`'s own default is the hostname, which changes on every rollout) |
+| `OBSIDIAN_EMAIL` | unset | Obsidian account email; required whenever a login is needed |
+| `OBSIDIAN_PASSWORD` | unset | Obsidian account password; required whenever a login is needed |
+| `OBSIDIAN_VAULT_PASSWORD` | unset | End-to-end encryption password of the remote vault (for the first link) |
+| `OBSIDIAN_TOTP_SECRET` | unset | Base32 TOTP seed if the account uses 2FA; the server derives the current code |
+| `XDG_CONFIG_HOME` | `$HOME/.config` | On Linux, `ob` keeps its state in `$XDG_CONFIG_HOME/obsidian-headless`; point it at persistent storage |
+
+`OBSIDIAN_SYNC_ENABLED` accepts `1/true/yes/on` and `0/false/no/off`. Any other value, a missing `VAULT_PATH` with sync enabled, or an invalid TOTP seed puts sync in the `failed` state at startup.
+
+The docker image defaults to `HOME=/data/home`, `XDG_CONFIG_HOME=/data/home/.config` and `VAULT_PATH=/data/vault`.
+
+## Authentication
+
+The MCP endpoint is served only under a path that carries the API key and a hash of it:
+
+```text
+https://your-domain.com/app/{MCP_API_KEY}/{HASH}/mcp
+```
+
+`HASH` is the hex **SHA-256** of `MD5_SALT + MCP_API_KEY`, or of the key alone when no salt is set. The variable is called `MD5_SALT` for compatibility with the sibling servers; no MD5 is involved.
+
+- `/app/health` is public and returns only status, version, whether services are initialized, and the sync state.
+- Any other path under `/app/` that does not start with the correct `/app/{MCP_API_KEY}/{HASH}/` prefix (wrong key or hash, missing parts, the bare prefix without a trailing path) is answered with an empty 404 after a 30-second delay (tarpit, against brute force). This happens before, and independently of, vault initialization, so a wrong guess looks the same whether or not the vault is available. Failed attempts are logged with the source IP, never with the path.
+- A request with the correct prefix but an unknown subpath (anything other than `.../mcp`) gets a plain 404 without the delay. Only requests with the correct prefix initialize the vault services, and only they can get a 503 when that initialization fails.
+- The key may contain only letters, digits, `-` and `_`. Generate one with `openssl rand -hex 32`.
+- Without `MCP_API_KEY` the server runs unauthenticated at `/mcp`. Use that only on a trusted local machine.
+
+Calculate the endpoint URL with `scripts/verify_auth.py`. It redacts the key and hash unless you pass `--show-secrets`:
+
+```bash
+python scripts/verify_auth.py --api-key "$MCP_API_KEY" --md5-salt "$MD5_SALT" --domain your-domain.com --show-secrets
+python scripts/verify_auth.py --domain localhost:8080 --no-https   # reads MCP_API_KEY / MD5_SALT from the environment
+```
+
+## How sync works
+
+When the HTTP server starts, a supervisor runs in the background. The server is healthy and serves the vault while it settles.
+
+1. **Bootstrap** (before every start or restart, idempotent, local checks only):
+    - `ob sync-list-local --json`: is `VAULT_PATH` already linked?
+    - `ob sync-status`: is a login token stored?
+    - If either is missing: `ob login --email ... [--mfa <code>]` with the password on stdin, then (if not linked) `ob sync-setup --vault $OBSIDIAN_VAULT --path $VAULT_PATH --device-name ...` with the vault password on stdin.
+2. **Run** `ob sync --path $VAULT_PATH --continuous` as a child in its own process group, with an allow-listed environment (no `OBSIDIAN_*`, `MCP_*` or cloud credentials).
+3. **Supervise**: transient failures back off from 2 s to 5 min. Credential or configuration failures (bad password, missing vault, expired subscription, missing native addon) go to `failed` and back off from 15 min to 6 h. A rejected token triggers one fresh login. All `ob` output is redacted before it is logged.
+4. **Stop** on shutdown: SIGTERM to the group, SIGKILL after 20 s.
+
+### Sync states
+
+| State | Meaning |
+|---|---|
+| `disabled` | `OBSIDIAN_SYNC_ENABLED` is false |
+| `starting` | Supervisor is starting |
+| `bootstrapping` | Checking the link and login, or running `ob login` / `ob sync-setup` |
+| `running` | `ob sync --continuous` is running |
+| `backoff` | A transient failure; waiting to restart |
+| `failed` | A credential or configuration problem; retries on the long back-off |
+| `stopped` | Shut down |
+
+`sync_status()` and `/app/health` report the state. `/app/health` stays 200 when sync is `failed`: a credentials problem is not a liveness failure.
+
+### Where `ob` keeps state
+
+On Linux `ob` uses `$XDG_CONFIG_HOME/obsidian-headless` (else `$HOME/.config/obsidian-headless`); on macOS and Windows, `$HOME/.obsidian-headless`. It holds:
+
+- `auth_token`: the account login token
+- `sync/<vaultId>/config.json`: the linked vault path and the **derived vault encryption key**
+- `sync/<vaultId>/state.db`: the sync database
+- `sync/<vaultId>/sync.log`: all `ob sync` output, appended and never rotated
+
+In a container keep `XDG_CONFIG_HOME` on the persistent volume so the login and the vault link survive restarts. `ob` also writes `.obsidian/` and a lock directory `.obsidian/.sync.lock` inside the vault, and ignores every path with a component starting with `.`. Only one `ob sync` may run per vault.
+
+## Docker
+
+The `Dockerfile` builds a two-stage `python:3.14-slim` image with Node 22 and the pinned `ob` CLI. `ob` is installed with `npm ci` under the repository's `.npmrc` (install scripts off). The only install step that runs is `better-sqlite3`'s, and the build fails if the addon does not load. The image runs as uid/gid 1000 under `tini` (PID 1, reaps the `ob` processes), starts `python -m src.server_remote` on port 8080, and needs no writable path except `/data` and `/tmp`, so it runs with a read-only root filesystem.
+
+`docker-compose.yml` runs it with a read-only root, `/tmp` as tmpfs, uid 1000, all capabilities dropped, a named volume at `/data` and a 45 s stop grace period. Put `MCP_API_KEY`, `MD5_SALT` and, for sync, `OBSIDIAN_SYNC_ENABLED=true` plus the `OBSIDIAN_*` variables in a git-ignored `.env` next to it. Sync is off by default, and the port is bound to 127.0.0.1 only.
+
+A shutdown can take about 37 s (10 s uvicorn graceful shutdown, then up to 20 s for `ob` to stop, then SIGKILL and the reap). Give an orchestrated deployment a termination grace period of at least 40 s, and run the server under an init process (`tini`, `docker run --init`).
+
+## Security notes
+
+- **Secrets at rest**: the `ob` state directory holds the account token and the derived vault encryption key. Anyone who can read that volume can read the vault. Protect it like the passwords themselves.
+- **Key in the URL**: the API key and its hash are part of the endpoint path. Use HTTPS only, keep access logs off, and make sure proxies in front do not log paths. The server disables uvicorn's access log. If it is turned on anyway (or `--log-level trace`), uvicorn's loggers print a request target only when it is exactly `/app/health`; every other target, including its query string, is shown as `[REDACTED]`, and the scope's query string, root path and headers are always hidden. Other free-text log messages and tracebacks only have the exact key and hash masked (case-insensitively, also when percent-encoded).
+- **DEBUG logging is not for production**: with `DEBUG=true`, the vault service logs the paths it is given and `sse_starlette` logs every response chunk, so anything a client puts into a tool argument, its own key included, can end up in the log.
+- **Credentials in the environment**: the account and vault passwords come from the environment and reach `ob` on stdin. Only the email and the short-lived TOTP code appear in the process list during login. Remove them once the volume is linked.
+- **One sync client per device**: do not run the Obsidian desktop app's Sync and headless sync on the same device; they would sync the same files against each other.
+- **Tool access is full read/write** to the vault (dot-folders excepted). Treat the endpoint URL as a credential.
+
+## Known limits
+
+- Files larger than `MAX_FILE_BYTES` (2 MB by default) are not read, written or indexed.
+- `ob` on Linux watches directories with inotify. A missed event (for example the inotify watch limit) is only recovered by restarting `ob sync`.
+- Remote downloads are written in place by `ob`, so a reader can briefly see a partial file.
+- `ob` matches the vault path lexically; always use the same spelling of `VAULT_PATH`.
+- `sync.log` is never rotated by `ob`.
+- Tested against `obsidian-headless` 0.0.14 on arm64; amd64 and a fresh Kubernetes volume are not covered by the recorded tests (see `DECISIONS.md`).

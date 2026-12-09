@@ -20,7 +20,12 @@ src/
     ├── links.py        # Parser, Obsidian link resolution, graph queries, move planning
     └── sync.py         # ob login/setup bootstrap and `ob sync --continuous` supervisor
 tests/                  # test_<module>.py per module; test_tools.py covers the tool layer
+tests/docs/             # contract tests for the docs publisher (canonical copy shared across repos)
 scripts/verify_auth.py  # endpoint URL calculator
+scripts/docs_versioning.py, scripts/publish_versioned_docs.py  # versioned docs (mike) publisher; canonical copies, only the config block in docs_versioning.py is repo-specific
+docs/                   # Zensical site: index, getting-started, configuration, tools, api (mkdocstrings from src/)
+zensical.toml           # docs site config; requirements-docs.txt pins the docs toolchain
+LICENSE                 # Apache-2.0
 package.json            # pinned ob CLI (npm, scripts disabled by .npmrc)
 Dockerfile              # runtime image (only better-sqlite3's install step runs)
 docker-compose.yml      # local run, hardened like the chart
@@ -38,6 +43,8 @@ conda run -n obsidian-mcp ruff check .
 conda run -n obsidian-mcp ruff format --check .
 conda run -n obsidian-mcp mypy src               # strict
 conda run -n obsidian-mcp bandit -q -r src
+conda run -n obsidian-mcp pip install -r requirements-docs.txt   # once
+conda run -n obsidian-mcp zensical build --clean                 # site/ (git-ignored)
 ```
 
 Run locally without sync: `VAULT_PATH=... OBSIDIAN_SYNC_ENABLED=false MCP_API_KEY=... python -m src.server_remote`.
