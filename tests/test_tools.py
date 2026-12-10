@@ -10,6 +10,7 @@ import hashlib
 import logging
 from pathlib import Path
 
+import fastmcp
 import pytest
 
 from src import server
@@ -520,3 +521,29 @@ def test_sync_status(root, monkeypatch, env, state):
     assert result["ok"] is True
     assert result["state"] == state
     assert result["pid"] is None
+
+
+# --------------------------------------------------------------------- entry point
+
+
+def test_stdio_entry_point_ignores_fastmcp_transport_settings(monkeypatch):
+    # FASTMCP_TRANSPORT=http (environment or a .env that server.py loads) must not
+    # turn `python -m src.server` into an unauthenticated HTTP server.
+    monkeypatch.setenv("FASTMCP_TRANSPORT", "http")
+    monkeypatch.setenv("FASTMCP_HOST", "0.0.0.0")
+    from_env = type(fastmcp.settings)()
+    assert from_env.transport == "http"  # what that environment configures
+    monkeypatch.setattr(fastmcp, "settings", from_env)
+    monkeypatch.setattr(server, "initialize_services", lambda: None)
+    started: list[str] = []
+
+    async def stdio(**kwargs):
+        started.append("stdio")
+
+    async def http(**kwargs):
+        started.append("http")
+
+    monkeypatch.setattr(server.mcp, "run_stdio_async", stdio)
+    monkeypatch.setattr(server.mcp, "run_http_async", http)
+    server.main()
+    assert started == ["stdio"]
