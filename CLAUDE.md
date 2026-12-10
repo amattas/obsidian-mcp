@@ -60,6 +60,7 @@ Run locally without sync: `VAULT_PATH=... OBSIDIAN_SYNC_ENABLED=false HOST=127.0
 - **Writes** go through `Vault` only (dot-prefixed temp file + rename). Never write vault files any other way: `ob` uploads whatever it sees.
 - **Tests**: TDD, `pytest.mark.parametrize` for variations, `tmp_path` vaults with `VAULT_PATH` set via `monkeypatch`. Test the wiring in `test_tools.py`; vault/link semantics belong in `test_vault.py`/`test_links.py`.
 - **Secrets**: never log or return credentials, the API key or its hash; `sync.py` redacts `ob` output.
+- **Note names are private** (DECISIONS.md 15): no note or folder name in a log record above DEBUG. `ob`'s own output is DEBUG-only; INFO gets per-verb counts and the exact `_STATUS_LINES` allowlist in `sync.py`. A failure's `ob` text goes in `_SyncFailure.detail` (kept in `last_error`, logged at DEBUG), never in `reason`, which is logged at WARNING.
 
 ## Gotchas
 

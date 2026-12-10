@@ -1,4 +1,5 @@
 import hashlib
+import logging
 import os
 import unicodedata
 from pathlib import Path
@@ -307,6 +308,32 @@ def test_index_skips_hidden_symlinked_oversized_and_binary(tmp_path):
     assert index.metadata("big.md")["content_indexed"] is False
 
 
+def private_names_above_debug(caplog, *names: str) -> list[str]:
+    return [
+        r.getMessage()
+        for r in caplog.records
+        if r.levelno >= logging.INFO and any(n in r.getMessage() for n in names)
+    ]
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root ignores file permissions")
+@pytest.mark.parametrize("unreadable", ["Private/Secret Note.md", "Private"])
+def test_index_reports_unreadable_entries_without_their_names(
+    tmp_path, caplog, unreadable
+):
+    # Note names are private and logs leave the host: the name is DEBUG-only.
+    vault = make_vault(tmp_path / "vault", {"Private/Secret Note.md": "", "x.md": ""})
+    (vault / unreadable).chmod(0)
+    try:
+        with caplog.at_level(logging.DEBUG, logger=links.logger.name):
+            LinkIndex(vault).backlinks("x.md")
+    finally:
+        (vault / unreadable).chmod(0o700)
+    assert [r for r in caplog.records if r.levelno == logging.WARNING]
+    assert private_names_above_debug(caplog, "Private", "Secret") == []
+    assert [r for r in caplog.records if unreadable in r.getMessage()]  # DEBUG
+
+
 class _Listing(list):
     """An already-read os.scandir result, usable as a context manager."""
 
@@ -319,8 +346,9 @@ class _Listing(list):
 
 @pytest.mark.parametrize("swap_after", ["listing", "walk", "eviction"])
 def test_index_never_follows_a_directory_swapped_for_a_symlink(
-    tmp_path, monkeypatch, swap_after
+    tmp_path, monkeypatch, caplog, swap_after
 ):
+    caplog.set_level(logging.DEBUG, logger=links.logger.name)
     # The parent directory of an indexed note becomes a symlink to an outside
     # directory after it was listed: right after the vault root was listed
     # ("listing"), after the walk reached the note, before it is read ("walk"), or
@@ -375,6 +403,7 @@ def test_index_never_follows_a_directory_swapped_for_a_symlink(
         assert index.search("OUTSIDE_SECRET", "content") == []
         assert index.tags() == []
     assert swapped
+    assert private_names_above_debug(caplog, "sub") == []
 
 
 def test_scan_holds_a_bounded_number_of_directory_fds(tmp_path, monkeypatch):

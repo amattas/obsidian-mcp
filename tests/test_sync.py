@@ -185,6 +185,19 @@ def assert_no_secrets(text: str) -> None:
         assert secret not in text
 
 
+def messages(caplog, level: int, *, exact: bool = True) -> list[str]:
+    """Messages logged at `level` (or at `level` and above when not `exact`)."""
+    return [
+        r.getMessage()
+        for r in caplog.records
+        if (r.levelno == level if exact else r.levelno >= level)
+    ]
+
+
+def logged(caplog, text: str) -> bool:
+    return any(text in r.getMessage() for r in caplog.records)
+
+
 def pid_gone(pid: int, wait: float = 3.0) -> bool:
     deadline = time.monotonic() + wait
     while time.monotonic() < deadline:
@@ -430,7 +443,8 @@ def test_fresh_bootstrap_sequence_keeps_secrets_out(fake_ob, monkeypatch, caplog
         (61, [1.0, 1.0, 1.0, 1.0, 1.0]),  # every run stayed up > 60 s: backoff resets
     ],
 )
-def test_restart_backoff(fake_ob, run_seconds, expected_delays):
+def test_restart_backoff(fake_ob, caplog, run_seconds, expected_delays):
+    caplog.set_level(logging.DEBUG, logger="src.services.sync")
     fake_ob.link()
     fake_ob.control(sync=[{"exit": 1, "stderr": "Sync failed: boom"}])
     clock = itertools.count(step=run_seconds).__next__
@@ -450,25 +464,37 @@ def test_restart_backoff(fake_ob, run_seconds, expected_delays):
     assert snapshot["state"] == SyncState.BACKOFF
     assert snapshot["last_exit_code"] == 1
     assert snapshot["restarts"] == len(expected_delays) - 1
-    assert "boom" in snapshot["last_error"]
+    assert snapshot["last_error"] == "ob sync exited with code 1: Sync failed: boom"
+    # ob's own words can name notes: above DEBUG only the supervisor's reason is logged
+    assert not [m for m in messages(caplog, logging.INFO, exact=False) if "boom" in m]
+    assert (
+        "Obsidian sync backoff: ob sync exited with code 1 (retrying in 1s);"
+        " ob output withheld, enable DEBUG to see it"
+    ) in messages(caplog, logging.WARNING)
+    assert logged(caplog, "Sync failed: boom")  # at DEBUG
+    assert len(
+        [m for m in messages(caplog, logging.WARNING) if "error output" in m]
+    ) == len(expected_delays)
 
 
 @pytest.mark.parametrize(
-    ("linked", "control", "failing_cmd", "reason"),
+    ("linked", "control", "failing_cmd", "reason", "raw"),
     [
         (
             False,
             {"login": [{"exit": 2, "stderr": f"Login failed: wrong {PASSWORD}"}]},
             "login",
             "login",
+            "Login failed: wrong",
         ),
         # ob 0.0.14 exits 0 without logging in when 2FA is required and no code is given
-        (False, {"login": [{"exit": 0, "stdout": ""}]}, "login", "2FA"),
+        (False, {"login": [{"exit": 0, "stdout": ""}]}, "login", "2FA", None),
         (
             False,
             {"sync-setup": [{"exit": 2, "stderr": "Failed to validate password."}]},
             "sync-setup",
             "validate password",
+            "Failed to validate password.",
         ),
         (
             True,
@@ -482,12 +508,14 @@ def test_restart_backoff(fake_ob, run_seconds, expected_delays):
             },
             "sync",
             "subscription",
+            "Your subscription",
         ),
     ],
 )
 def test_fatal_failures_land_in_failed_without_rapid_retries(
-    fake_ob, linked, control, failing_cmd, reason
+    fake_ob, caplog, linked, control, failing_cmd, reason, raw
 ):
+    caplog.set_level(logging.DEBUG, logger="src.services.sync")
     if linked:
         fake_ob.link()
     fake_ob.control(**control)
@@ -504,6 +532,11 @@ def test_fatal_failures_land_in_failed_without_rapid_retries(
     assert fake_ob.cmds().count(failing_cmd) == 1
     assert reason in snapshot["last_error"]
     assert_no_secrets(json.dumps(snapshot))
+    above_debug = messages(caplog, logging.INFO, exact=False)
+    assert [m for m in above_debug if "Obsidian sync failed" in m]
+    if raw is not None:  # ob's own output is DEBUG-only
+        assert not [m for m in above_debug if raw in m]
+        assert raw in "\n".join(messages(caplog, logging.DEBUG))
 
 
 @pytest.mark.parametrize(
@@ -569,3 +602,134 @@ def test_stop_kills_stubborn_child_and_its_group(fake_ob):
     assert pid_gone(snapshot["pid"])
     assert pid_gone(int(grandchild_file.read_text()))
     assert sup.status()["state"] == SyncState.STOPPED
+
+
+# --- sync output logging ----------------------------------------------------------------
+# ob 0.0.14 prints per-file progress on stdout as `<verb> <vault-relative path>` and errors
+# (often with a path) on stderr; see DECISIONS.md "ob CLI findings" 10. Note names are
+# private, so above DEBUG only counts and exact, path-free status lines are logged.
+
+NOTE = "Gifts/2025/Some Note.md"
+STATUS_LINES = [
+    "Connecting...",
+    "Connection successful. Detecting changes...",
+    "Fully synced",
+]
+ERROR_LINES = [
+    f"Sync error: Error: ENOENT: no such file or directory, open '/vault/{NOTE}'",
+    "    at async open (node:internal/fs/promises:639:25)",
+]
+
+
+@pytest.mark.parametrize(
+    ("progress", "summary"),
+    [
+        (
+            [
+                f"Downloading {NOTE}",
+                f"Downloaded {NOTE}",
+                f"Accepted {NOTE}",
+                "Downloading Gifts/2025",
+            ],
+            "downloaded=2 uploaded=0 deleted=0",
+        ),
+        (
+            [
+                f"Uploading file {NOTE}",
+                f"Upload complete {NOTE}",
+                "Uploading Gifts/2026",
+                f"Deleting remote file {NOTE}",
+                "Deleting remote folder Gifts/2024",
+                f"Deleting {NOTE}",
+                f"Removing local-only file {NOTE}",
+            ],
+            "downloaded=0 uploaded=2 deleted=4",
+        ),
+        # unknown shapes and near-misses: DEBUG only, counted nowhere
+        (
+            [
+                "  Vault: Gifts (v1)",
+                "  Excluded folders: Gifts",
+                "Fully synced Gifts",
+                f"Merging conflicted file {NOTE}",
+                "Downloading",
+                f" Uploading {NOTE}",
+                f"downloading {NOTE}",
+            ],
+            None,
+        ),
+    ],
+    ids=["downloads", "uploads-deletes", "unrecognised"],
+)
+def test_sync_output_above_debug_is_counts_and_known_status_lines(
+    fake_ob, caplog, progress, summary
+):
+    caplog.set_level(logging.DEBUG, logger="src.services.sync")
+    fake_ob.link()
+    stdout = [STATUS_LINES[0], *progress, *STATUS_LINES[1:]]
+    fake_ob.control(
+        sync=[{"stdout": "\n".join(stdout), "stderr": "\n".join(ERROR_LINES)}]
+    )
+
+    _, _, snapshot = drive(
+        fake_ob.config(),
+        lambda s, sl: (
+            logged(caplog, "Starting sync:") and logged(caplog, ERROR_LINES[-1].strip())
+        ),
+        clock=lambda: 0.0,  # the summary interval never elapses: one summary at the end
+    )
+
+    pid = snapshot["pid"]
+    debug, info = messages(caplog, logging.DEBUG), messages(caplog, logging.INFO)
+    for line in [*progress, *ERROR_LINES]:
+        assert f"ob[{pid}]: {line}" in debug
+    for line in [*STATUS_LINES, "Starting sync:"]:
+        assert f"ob[{pid}]: {line}" in info
+    assert [m for m in info if "sync activity" in m] == (
+        [f"ob[{pid}]: sync activity: {summary}"] if summary else []
+    )
+    assert [m for m in messages(caplog, logging.WARNING) if f"ob[{pid}]" in m] == [
+        f"ob[{pid}]: 2 lines of error output withheld; enable DEBUG to see them"
+    ]
+    for message in messages(caplog, logging.INFO, exact=False):
+        assert "Gifts" not in message and "Some Note" not in message
+
+
+@pytest.mark.parametrize(
+    ("clock", "interval", "expected"),
+    [
+        # quiet after a burst: one summary once the interval has passed, while ob runs
+        (time.monotonic, 0.2, ["downloaded=3 uploaded=0 deleted=0"]),
+        # by this clock each line comes 100 s after the last: at most one per interval
+        (
+            itertools.count(step=100).__next__,
+            30.0,
+            ["downloaded=1 uploaded=0 deleted=0"] * 3,
+        ),
+    ],
+    ids=["idle-flush", "interval-elapsed-per-line"],
+)
+def test_sync_activity_summary_is_rate_limited(
+    fake_ob, caplog, clock, interval, expected
+):
+    caplog.set_level(logging.INFO, logger="src.services.sync")
+    fake_ob.link()
+    fake_ob.control(
+        sync=[{"stdout": "\n".join(f"Downloading Gifts/{n}.md" for n in range(3))}]
+    )
+
+    def summaries() -> list[str]:
+        return [
+            m.split("sync activity: ")[1]
+            for m in messages(caplog, logging.INFO)
+            if "sync activity: " in m
+        ]
+
+    drive(
+        fake_ob.config(),
+        lambda s, sl: running(s, sl) and len(summaries()) == len(expected),
+        clock=clock,
+        activity_log_interval=interval,
+    )
+
+    assert summaries() == expected  # flushed while running; nothing left at the end
