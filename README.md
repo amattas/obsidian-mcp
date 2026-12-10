@@ -75,8 +75,9 @@ https://your-domain.com/app/{MCP_API_KEY}/{HASH}/mcp
 - `/app/health` is public and returns only status, version, whether services are initialized, and the sync state.
 - Any other path under `/app/` that does not start with the correct `/app/{MCP_API_KEY}/{HASH}/` prefix (wrong key or hash, missing parts, the bare prefix without a trailing path) is answered with an empty 404 after a 30-second delay (anti-brute-force). This happens before, and independently of, vault initialization, so a wrong guess looks the same whether or not the vault is available. Failed attempts are logged with the source IP, never with the path.
 - A request with the correct prefix but an unknown subpath (anything other than `.../mcp`) gets a plain 404 without the delay. Only requests with the correct prefix initialize the vault services, and only they can get a 503 when that initialization fails.
-- The key may contain only letters, digits, `-` and `_`. Generate one with `openssl rand -hex 32`.
-- Without `MCP_API_KEY` the server runs unauthenticated at `/mcp`. Use that only on a trusted local machine.
+- The key may contain only ASCII letters and digits, `-` and `_`, with at least one letter or digit (no other characters, no non-ASCII letters, no trailing newline). Any other key stops the server at startup; the message never repeats the key. Generate one with `openssl rand -hex 32`.
+- Without `MCP_API_KEY` (unset or empty) the server runs unauthenticated at `/mcp`, and only on a loopback address: it refuses to start, with a message on stderr and exit status 1, unless `HOST` is `localhost`, an address in `127.0.0.0/8` or `::1` (surrounding whitespace, case and one pair of IPv6 brackets do not matter: `[::1]` binds `::1`; IPv4-mapped and zone-scoped forms such as `::ffff:127.0.0.1` or `::1%lo0`, and `[[::1]]`, are refused). Before logging endpoints or starting uvicorn the server test-binds every address `HOST` resolves to on `PORT`, and exits 1 with `Cannot listen on HOST=... PORT=...: <reason>` if one fails. The default `HOST` is `0.0.0.0`, so a keyless start needs `HOST=127.0.0.1` (or a key). In that mode every request, `/app/health` included, needs a loopback `Host` header (else 421) and, if it sends an `Origin`, a loopback one (else 403, `Origin: null` included). The check runs before the vault is initialized (DNS-rebinding protection). With a key, `/app/health` is public for any `Host`.
+- Only `python -m src.server_remote` serves HTTP, and only it applies the path authentication and the bind check. `python -m src.server` is stdio-only, whatever `FASTMCP_TRANSPORT` says. Do not serve the `mcp` object from `src/server.py` over HTTP in any other way: it would have no authentication.
 
 Calculate the endpoint URL with `scripts/verify_auth.py` (it redacts the key and hash unless you pass `--show-secrets`):
 
@@ -93,10 +94,10 @@ The server reads the environment, plus `.env` and `.env.local` in the working di
 
 | Variable | Default | Description |
 |---|---|---|
-| `MCP_API_KEY` | unset (unauthenticated) | API key in the endpoint path |
+| `MCP_API_KEY` | unset (unauthenticated, loopback `HOST` only) | API key in the endpoint path |
 | `MD5_SALT` | empty | Salt prepended to the key before SHA-256 hashing |
-| `HOST` | `0.0.0.0` | Bind address |
-| `PORT` | `8080` | Listen port |
+| `HOST` | `0.0.0.0` | Bind address. Surrounding whitespace is trimmed, case is ignored and one pair of IPv6 brackets is dropped (`[::1]` binds `::1`); that one value is checked, bound and logged. Without `MCP_API_KEY` only `localhost`, `127.0.0.0/8` and `::1` are accepted (not `::ffff:127.0.0.1`, `::1%lo0` or `[[::1]]`). Exits 1 with one line on stderr if there is no key and `HOST` is not loopback, or if `HOST`/`PORT` cannot be bound (address not configured, port in use, name not resolvable or encodable) |
+| `PORT` | `8080` | Listen port, an integer from 1 to 65535 (surrounding whitespace allowed); anything else exits 1 with a message on stderr |
 | `DEBUG` | `false` | `true` enables debug logging |
 | `VAULT_PATH` | required | Vault directory; created (mode 0700) if missing |
 | `MAX_FILE_BYTES` | `2000000` | Largest file read, written or indexed, in bytes |
@@ -126,7 +127,7 @@ When the HTTP server starts, a supervisor runs in the background (the server is 
    - `ob sync-status`: is a login token stored?
    - If either is missing: `ob login --email ... [--mfa <code>]` with the password on stdin, then (if not linked) `ob sync-setup --vault $OBSIDIAN_VAULT --path $VAULT_PATH --device-name ...` with the vault password on stdin. Passwords never go on the command line; only the email and the 30-second TOTP code do.
 2. **Run** `ob sync --path $VAULT_PATH --continuous` as a child in its own process group, with an allow-listed environment (no `OBSIDIAN_*`, `MCP_*` or cloud credentials).
-3. **Supervise**: transient failures back off from 2 s to 5 min; credential or configuration failures (bad password, missing vault, expired subscription, missing native addon) go to `failed` and back off from 15 min to 6 h. A rejected token triggers one fresh login. All `ob` output is redacted before it is logged, and `ob`'s own lines (per-file paths, errors, login and setup output) are logged at DEBUG only, because note names are private (DECISIONS.md 11). At INFO the log shows `ob[<pid>]: sync activity: downloaded=N uploaded=N deleted=N` at most every 30 s while files move, a fixed set of path-free status lines (`Connecting...`, `Fully synced`, ...), a WARNING with the number of withheld error lines, and each back-off with the supervisor's own reason. `sync_status()` still returns the full `last_error`. See [Sync logging](docs/configuration.md#sync-logging).
+3. **Supervise**: transient failures back off from 2 s to 5 min; credential or configuration failures (bad password, missing vault, expired subscription, missing native addon) go to `failed` and back off from 15 min to 6 h. A rejected token triggers one fresh login. All `ob` output is redacted before it is logged, and `ob`'s own lines (per-file paths, errors, login and setup output) are logged at DEBUG only, because note names are private (DECISIONS.md 15). At INFO the log shows `ob[<pid>]: sync activity: downloaded=N uploaded=N deleted=N` at most every 30 s while files move, a fixed set of path-free status lines (`Connecting...`, `Fully synced`, ...), a WARNING with the number of withheld error lines, and each back-off with the supervisor's own reason. `sync_status()` still returns the full `last_error`. See [Sync logging](docs/configuration.md#sync-logging).
 4. **Stop** on shutdown: SIGTERM to the group, SIGKILL after 20 s. With uvicorn's 10 s graceful shutdown in front, a shutdown can take about 37 s, so give the pod a `terminationGracePeriodSeconds` of at least 40, and run the server under an init process (`tini`, `docker run --init`) so the killed `ob` processes are reaped (see DECISIONS.md 8 and 9).
 
 `sync_status()` and `/app/health` report the state: `disabled`, `starting`, `bootstrapping`, `running`, `backoff`, `failed` or `stopped`.
@@ -158,15 +159,16 @@ pytest -q
 ruff check . && ruff format --check . && mypy src && bandit -q -r src
 ```
 
-Run the HTTP server against a scratch vault without sync:
+Run the HTTP server against a scratch vault without sync, on loopback only, with a freshly generated key (never reuse a key copied from an example):
 
 ```bash
-VAULT_PATH=$PWD/scratch-vault OBSIDIAN_SYNC_ENABLED=false MCP_API_KEY=dev-key-0123456789 \
+export MCP_API_KEY="$(openssl rand -hex 32)" MD5_SALT="$(openssl rand -hex 16)"
+VAULT_PATH=$PWD/scratch-vault OBSIDIAN_SYNC_ENABLED=false HOST=127.0.0.1 \
   python -m src.server_remote
-python scripts/verify_auth.py --api-key dev-key-0123456789 --domain localhost:8080 --no-https --show-secrets
+python scripts/verify_auth.py --domain localhost:8080 --no-https --show-secrets   # reads MCP_API_KEY / MD5_SALT
 ```
 
-`python -m src.server` serves the same tools over stdio, without the sync supervisor.
+`python -m src.server` serves the same tools over stdio only (it ignores `FASTMCP_TRANSPORT`), without the sync supervisor.
 
 To run sync locally, install the pinned CLI with `npm ci` (the repository's `.npmrc` disables install scripts and enforces a release-age cooldown) and set `OB_PATH=$PWD/node_modules/.bin/ob`. `ob sync` also needs the `better-sqlite3` native addon, whose install script is disabled by that `.npmrc`; build that one package explicitly (`npm rebuild better-sqlite3`) after reviewing it. Without it the supervisor reports `failed` with a clear reason.
 
@@ -180,12 +182,12 @@ docker compose up -d      # builds if needed; health at http://127.0.0.1:8080/ap
 docker compose down       # add -v to delete the data volume (vault and ob state)
 ```
 
-`docker-compose.yml` mirrors the chart's hardening (read-only root, `/tmp` tmpfs, uid 1000, all capabilities dropped, named volume at `/data`, 45 s stop grace period). Put `MCP_API_KEY`, `MD5_SALT` and, for sync, `OBSIDIAN_SYNC_ENABLED=true` plus the `OBSIDIAN_*` variables in a git-ignored `.env` next to it; sync is off by default and, without `MCP_API_KEY`, the endpoint is unauthenticated (the port is bound to 127.0.0.1 only).
+`docker-compose.yml` mirrors the chart's hardening (read-only root, `/tmp` tmpfs, uid 1000, all capabilities dropped, named volume at `/data`, 45 s stop grace period). Put `MCP_API_KEY`, `MD5_SALT` and, for sync, `OBSIDIAN_SYNC_ENABLED=true` plus the `OBSIDIAN_*` variables in a git-ignored `.env` next to it; sync is off by default and the published port is bound to 127.0.0.1 only. `MCP_API_KEY` is required: inside the container the server binds `0.0.0.0`, so without a key it refuses to start (see [Authentication](#authentication)).
 
 ## Security notes
 
 - **Secrets at rest**: the `ob` state directory holds the account token and the derived vault encryption key. On the deployment they live on the `/data` volume; anyone who can read that volume can read the vault. Protect it like the passwords themselves.
-- **Key in the URL**: the API key and its hash are part of the endpoint path. Use HTTPS only, keep access logs off, and make sure proxies in front do not log paths. The server disables uvicorn's access log. If it is turned on anyway (or `--log-level trace`), uvicorn's loggers print a request target only when it is exactly `/app/health`; every other target, including its query string, is shown as `[REDACTED]`, and the scope's query string, root path and headers are always hidden. Other free-text log messages and tracebacks only have the exact key and hash masked (case-insensitively, also when percent-encoded).
+- **Key in the URL**: the API key and its hash are part of the endpoint path. Use HTTPS only, keep access logs off, and make sure proxies in front do not log paths. The server disables uvicorn's access log. Redaction applies to every log record in the process as it is created (any logger, including FastMCP's and uvicorn's, and handlers added later); a record that cannot be redacted is replaced by a placeholder. If the access log is turned on anyway (or `--log-level trace`), a request target is printed only when it is exactly `/app/health`; every other target, including its query string, is shown as `[REDACTED]`, and the scope's query string, root path and headers are always hidden. Other log messages, arguments (including dicts with a `path` key), tracebacks and stack info only have the exact key and hash masked (case-insensitively, also when percent-encoded), so vault paths stay readable. A key shorter than 8 characters is not masked (startup warns about it); its hash always is. Fields added with `extra=` and records built with `logging.makeLogRecord` bypass redaction; the server uses neither.
 - **DEBUG logging is not for production**: with `DEBUG=true`, the vault service logs the paths it is given, the sync supervisor logs every `ob` output line (note paths included), and `sse_starlette` logs every response chunk, so anything a client puts into a tool argument, its own key included, can end up in the log. Without it, the sync supervisor and the link index log no note names; a traceback of an unexpected error can still contain one (DECISIONS.md 10).
 - **Credentials in the pod**: the account and vault passwords come from the environment (on GKE: 1Password, then GCP Secret Manager, then an ExternalSecret) and reach `ob` on stdin. Only the email and the short-lived TOTP code appear in the process list during login.
 - **One sync client per device**: do not run the Obsidian desktop app's Sync and headless sync on the same device; they would sync the same files against each other.

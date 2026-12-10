@@ -64,7 +64,7 @@ _REPLACED_ERRNOS = frozenset({errno.ELOOP, errno.EMLINK, errno.ENOTDIR})
 
 def _log_skipped(level: int, what: str, rel: str, why: str | None) -> None:
     """Log a scan problem at ``level`` without the entry's name, which is DEBUG-only:
-    note and folder names are private and logs leave the host (DECISIONS.md 11)."""
+    note and folder names are private and logs leave the host (DECISIONS.md 15)."""
     where = "a vault entry" if rel else "the vault root"
     logger.log(level, "%s %s: %s", what, where, why)
     if rel:

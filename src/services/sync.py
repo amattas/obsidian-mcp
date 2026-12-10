@@ -97,7 +97,7 @@ _FATAL_MARKERS = (
     ),
     ("Encryption key not found", "vault encryption key missing; re-run ob sync-setup"),
 )
-# What `ob sync` output may reach the log above DEBUG (DECISIONS.md 11). ob prints per-file
+# What `ob sync` output may reach the log above DEBUG (DECISIONS.md 15). ob prints per-file
 # progress as `<verb> <vault-relative path>` and errors with paths, and note names are
 # private, so raw lines are DEBUG-only. At INFO the supervisor logs only per-verb counts
 # and the complete status lines below, which carry no path (ob 0.0.14, "ob CLI findings"

@@ -6,7 +6,8 @@ This guide shows how to run the Obsidian MCP server, link it to your Obsidian Sy
 
 ```bash
 # Create .env next to docker-compose.yml with MCP_API_KEY and MD5_SALT
-# (see Configuration for every variable)
+# (see Configuration for every variable). MCP_API_KEY is required: without it
+# the container refuses to start, because it binds 0.0.0.0 inside.
 
 docker compose up -d      # builds the image if needed
 docker compose logs -f    # watch startup; Ctrl-C to leave
@@ -86,14 +87,16 @@ conda activate obsidian-mcp
 pip install -e ".[dev]"
 ```
 
-Run the HTTP server against a scratch vault without sync:
+Run the HTTP server against a scratch vault without sync, on loopback only, with a freshly generated key (never reuse a key copied from an example):
 
 ```bash
-VAULT_PATH=$PWD/scratch-vault OBSIDIAN_SYNC_ENABLED=false MCP_API_KEY=dev-key-0123456789 \
+export MCP_API_KEY="$(openssl rand -hex 32)" MD5_SALT="$(openssl rand -hex 16)"
+VAULT_PATH=$PWD/scratch-vault OBSIDIAN_SYNC_ENABLED=false HOST=127.0.0.1 \
   python -m src.server_remote
+python scripts/verify_auth.py --domain localhost:8080 --no-https --show-secrets   # reads MCP_API_KEY / MD5_SALT
 ```
 
-`python -m src.server` serves the same tools over stdio, without the sync supervisor.
+`python -m src.server` serves the same tools over stdio only (it ignores `FASTMCP_TRANSPORT`), without the sync supervisor.
 
 To run sync locally, install the pinned CLI with `npm ci` and set `OB_PATH=$PWD/node_modules/.bin/ob`. The repository's `.npmrc` disables install scripts and enforces a release-age cooldown. `ob sync` also needs the `better-sqlite3` native addon, whose install script that `.npmrc` disables; after reviewing it, build that one package explicitly with `npm rebuild better-sqlite3`. Without it the supervisor reports `failed` with a clear reason.
 

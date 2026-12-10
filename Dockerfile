@@ -69,6 +69,8 @@ USER mcp
 ENV PATH="/opt/ob/node_modules/.bin:${PATH}"
 ENV PYTHONUNBUFFERED=1
 ENV PYTHONDONTWRITEBYTECODE=1
+# All interfaces, so the server requires MCP_API_KEY: without a key it refuses any
+# non-loopback bind and exits 1 (DECISIONS.md 13).
 ENV HOST=0.0.0.0
 ENV PORT=8080
 ENV HOME=/data/home
@@ -83,5 +85,6 @@ HEALTHCHECK --interval=30s --timeout=3s --start-period=5s --retries=3 \
 
 ENTRYPOINT ["tini", "--"]
 # server_remote.main() runs uvicorn with uvloop/httptools, no access log, no server
-# header and a 10 s graceful shutdown (DECISIONS.md 9).
+# header and a 10 s graceful shutdown (DECISIONS.md 9). It is the only start path
+# that applies the auth and bind checks (no module-level app; DECISIONS.md 14).
 CMD ["python", "-m", "src.server_remote"]
