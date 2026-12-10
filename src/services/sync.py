@@ -97,6 +97,29 @@ _FATAL_MARKERS = (
     ),
     ("Encryption key not found", "vault encryption key missing; re-run ob sync-setup"),
 )
+# What `ob sync` output may reach the log above DEBUG (DECISIONS.md 11). ob prints per-file
+# progress as `<verb> <vault-relative path>` and errors with paths, and note names are
+# private, so raw lines are DEBUG-only. At INFO the supervisor logs only per-verb counts
+# and the complete status lines below, which carry no path (ob 0.0.14, "ob CLI findings"
+# 10). Allowlist, not denylist: an unknown line is never logged above DEBUG.
+_ACTIVITY_VERBS = (
+    ("Downloading ", "downloaded"),
+    ("Uploading ", "uploaded"),  # also "Uploading file "
+    ("Deleting ", "deleted"),  # also "Deleting remote file|folder "
+    ("Removing local-only ", "deleted"),  # mirror-remote mode
+)
+_ACTIVITY_KEYS = ("downloaded", "uploaded", "deleted")
+_STATUS_LINES = frozenset(
+    {
+        "Starting sync:",
+        "Waiting to connect to server",
+        "Connecting...",
+        "Connection successful. Detecting changes...",
+        "Disconnected from server",
+        "Fully synced",
+        "Received signal to shut down...",
+    }
+)
 _TRANSIENT_MARKERS = (
     "fetch failed",
     "HTTP Error 5",
@@ -243,12 +266,17 @@ class SyncState(StrEnum):
 
 
 class _SyncFailure(Exception):
-    """A failed step. ``fatal`` failures need a human (or time), so they back off long."""
+    """A failed step. ``fatal`` failures need a human (or time), so they back off long.
 
-    def __init__(self, reason: str, *, fatal: bool) -> None:
+    ``reason`` is the supervisor's own wording and is logged; ``detail`` is ``ob``'s output,
+    which can name notes, so it goes to ``last_error`` and DEBUG only.
+    """
+
+    def __init__(self, reason: str, *, fatal: bool, detail: str | None = None) -> None:
         super().__init__(reason)
         self.reason = reason
         self.fatal = fatal
+        self.detail = detail
 
 
 @dataclass(frozen=True)
@@ -298,6 +326,54 @@ def _signal_group(pid: int, sig: signal.Signals) -> None:
         logger.debug("cannot signal process group %d", pid)
 
 
+def _activity(line: str) -> str | None:
+    """The counter for an ``ob sync`` progress line, by its leading verb; None if none."""
+    for prefix, key in _ACTIVITY_VERBS:
+        if line.startswith(prefix):
+            return key
+    return None
+
+
+class _Digest:
+    """Counts for one output stream, handed to ``emit`` at most once per ``interval``.
+
+    The first count after an emit opens a window; the counts are emitted once it has
+    lasted ``interval`` (:meth:`wait_time` reaches 0), and by :meth:`flush` at the end.
+    """
+
+    def __init__(
+        self,
+        keys: Sequence[str],
+        interval: float,
+        clock: Callable[[], float],
+        emit: Callable[[dict[str, int]], None],
+    ) -> None:
+        self._keys = keys
+        self._interval = interval
+        self._clock = clock
+        self._emit = emit
+        self._counts = dict.fromkeys(keys, 0)
+        self._due_at: float | None = None
+
+    def add(self, key: str) -> None:
+        self._counts[key] += 1
+        if self._due_at is None:
+            self._due_at = self._clock() + self._interval
+
+    def wait_time(self) -> float | None:
+        """Seconds until pending counts are due; None if nothing is pending."""
+        if self._due_at is None:
+            return None
+        return max(0.0, self._due_at - self._clock())
+
+    def flush(self) -> None:
+        if self._due_at is None:
+            return
+        counts, self._counts = self._counts, dict.fromkeys(self._keys, 0)
+        self._due_at = None
+        self._emit(counts)
+
+
 class SyncSupervisor:
     """Runs ``ob sync --continuous`` under supervision; see the module docstring."""
 
@@ -311,6 +387,7 @@ class SyncSupervisor:
         auth_backoff_max: float = 21600.0,
         stable_after: float = 60.0,
         command_timeout: float = 120.0,
+        activity_log_interval: float = 30.0,
         sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
         clock: Callable[[], float] = time.monotonic,
         rng: Callable[[], float] | None = None,
@@ -319,6 +396,8 @@ class SyncSupervisor:
             raise ValueError("need 0 < backoff_initial <= backoff_max")
         if not 0 < auth_backoff_initial <= auth_backoff_max:
             raise ValueError("need 0 < auth_backoff_initial <= auth_backoff_max")
+        if not activity_log_interval > 0:
+            raise ValueError("need activity_log_interval > 0")
         self._config = config
         self._backoff_initial = backoff_initial
         self._backoff_max = backoff_max
@@ -326,6 +405,7 @@ class SyncSupervisor:
         self._auth_backoff_max = auth_backoff_max
         self._stable_after = stable_after
         self._command_timeout = command_timeout
+        self._activity_log_interval = activity_log_interval
         self._sleep = sleep
         self._clock = clock
         self._rng = rng or secrets.SystemRandom().random
@@ -416,16 +496,29 @@ class SyncSupervisor:
                 if failure.fatal:
                     fatal += 1
                     await self._back_off(
-                        SyncState.FAILED, failure.reason, fatal, auth=True
+                        SyncState.FAILED,
+                        failure.reason,
+                        fatal,
+                        auth=True,
+                        detail=failure.detail,
                     )
                 else:
                     transient += 1
-                    await self._back_off(SyncState.BACKOFF, failure.reason, transient)
+                    await self._back_off(
+                        SyncState.BACKOFF,
+                        failure.reason,
+                        transient,
+                        detail=failure.detail,
+                    )
                 continue
             except Exception as exc:
                 transient += 1
-                reason = f"unexpected error: {type(exc).__name__}: {exc}"
-                await self._back_off(SyncState.BACKOFF, reason, transient)
+                await self._back_off(
+                    SyncState.BACKOFF,
+                    f"unexpected error: {type(exc).__name__}",
+                    transient,
+                    detail=str(exc) or None,
+                )
                 continue
             if self._stop_requested():  # the child exited because stop() ended it
                 return
@@ -452,14 +545,27 @@ class SyncSupervisor:
                 )
             else:
                 transient += 1
-                reason = f"ob sync exited with code {outcome.returncode}"
-                if outcome.last_error_line:
-                    reason += f": {outcome.last_error_line}"
-                await self._back_off(SyncState.BACKOFF, reason, transient)
+                await self._back_off(
+                    SyncState.BACKOFF,
+                    f"ob sync exited with code {outcome.returncode}",
+                    transient,
+                    detail=outcome.last_error_line,
+                )
 
     async def _back_off(
-        self, state: SyncState, reason: str, attempt: int, *, auth: bool = False
+        self,
+        state: SyncState,
+        reason: str,
+        attempt: int,
+        *,
+        auth: bool = False,
+        detail: str | None = None,
     ) -> None:
+        """Record the failure and sleep before the next attempt.
+
+        ``last_error`` (returned to the authenticated client) keeps ``ob``'s ``detail``;
+        the log keeps it at DEBUG only, because ``ob`` output can name notes.
+        """
         initial, cap = (
             (self._auth_backoff_initial, self._auth_backoff_max)
             if auth
@@ -467,13 +573,18 @@ class SyncSupervisor:
         )
         delay = min(cap, initial * 2 ** min(attempt - 1, 32))
         delay *= 1 - _JITTER * self._rng()
-        self._last_error = self._sanitize(reason)
+        self._last_error = self._sanitize(f"{reason}: {detail}" if detail else reason)
         self._set_state(state)
+        if detail:
+            logger.debug(
+                "Obsidian sync %s detail: %s", state.value, self._sanitize(detail)
+            )
         logger.warning(
-            "Obsidian sync %s: %s (retrying in %.0fs)",
+            "Obsidian sync %s: %s (retrying in %.0fs)%s",
             state.value,
-            self._last_error,
+            self._sanitize(reason),
             delay,
+            "; ob output withheld, enable DEBUG to see it" if detail else "",
         )
         await self._sleep(delay)
 
@@ -509,7 +620,7 @@ class SyncSupervisor:
     async def _is_linked(self) -> bool:
         result = await self._run_cmd("sync-list-local", "--json")
         if result.returncode != 0:
-            raise _SyncFailure(self._describe("sync-list-local", result), fatal=False)
+            raise self._cmd_failure("sync-list-local", result, fatal=False)
         try:
             vaults = json.loads(result.stdout)["vaults"]
             paths = {os.path.abspath(str(vault["path"])) for vault in vaults}
@@ -526,9 +637,7 @@ class SyncSupervisor:
         )
         if result.returncode != 0:
             # exit 2: the stored vault encryption key is missing; setup must be redone
-            raise _SyncFailure(
-                self._describe("sync-status", result), fatal=result.returncode == 2
-            )
+            raise self._cmd_failure("sync-status", result, fatal=result.returncode == 2)
         return _NOT_LOGGED_IN_MARKER not in result.stdout
 
     async def _login(self) -> None:
@@ -555,8 +664,9 @@ class SyncSupervisor:
             )
         # Anything but a clear network error counts as a credential problem, so a bad
         # password backs off for a long time instead of hammering the login endpoint.
-        raise _SyncFailure(
-            self._describe("login", result),
+        raise self._cmd_failure(
+            "login",
+            result,
             fatal=result.returncode is None or not _is_transient(result),
         )
 
@@ -578,8 +688,9 @@ class SyncSupervisor:
         if result.returncode == 0:
             return
         # exit 2: no token / wrong vault password; 3: no such vault; 1: other
-        raise _SyncFailure(
-            self._describe("sync-setup", result),
+        raise self._cmd_failure(
+            "sync-setup",
+            result,
             fatal=result.returncode is not None and not _is_transient(result),
         )
 
@@ -634,13 +745,13 @@ class SyncSupervisor:
             _signal_group(proc.pid, signal.SIGKILL)
         stdout = self._redact(out.decode("utf-8", "replace"))
         stderr = self._redact(err.decode("utf-8", "replace"))
-        if log_output:
+        if log_output:  # DEBUG only: setup output names the vault and the account
             for line in stdout.splitlines():
                 if line.strip():
-                    logger.info("ob %s: %s", args[0], line)
+                    logger.debug("ob %s: %s", args[0], line)
             for line in stderr.splitlines():
                 if line.strip():
-                    logger.warning("ob %s: %s", args[0], line)
+                    logger.debug("ob %s (stderr): %s", args[0], line)
         return _CmdResult(proc.returncode, stdout, stderr)
 
     async def _run_child(self) -> _RunOutcome:
@@ -665,8 +776,8 @@ class SyncSupervisor:
         logger.info("ob sync started (pid %d)", proc.pid)
 
         readers = {
-            asyncio.create_task(self._pump(proc.stdout, logging.INFO, proc.pid)),
-            asyncio.create_task(self._pump(proc.stderr, logging.WARNING, proc.pid)),
+            asyncio.create_task(self._pump(proc.stdout, proc.pid, is_error=False)),
+            asyncio.create_task(self._pump(proc.stderr, proc.pid, is_error=True)),
         }
         waiter = asyncio.create_task(proc.wait())
         trigger = asyncio.create_task(self._restart_requested.wait())
@@ -698,22 +809,73 @@ class SyncSupervisor:
             last_error_line=self._run_last_error_line,
         )
 
-    async def _pump(self, stream: asyncio.StreamReader, level: int, pid: int) -> None:
-        """Log a child's output line by line, redacted, and watch for known markers."""
-        while True:
-            try:
-                raw = await stream.readline()
-            except ValueError:  # line longer than _STREAM_LIMIT; the reader skips it
-                logger.log(level, "ob[%d]: <overlong output line dropped>", pid)
-                continue
-            if not raw:
-                return
-            self._last_output_at = _now()
-            line = self._redact(raw.decode("utf-8", "replace").rstrip())
-            if not line.strip():
-                continue
-            logger.log(level, "ob[%d]: %s", pid, line)
-            self._inspect(line, is_error=level >= logging.WARNING)
+    async def _pump(
+        self, stream: asyncio.StreamReader, pid: int, *, is_error: bool
+    ) -> None:
+        """Watch a child's output for known markers and log it without note names.
+
+        Every line is logged, redacted, at DEBUG only. Above DEBUG: stdout's allowlisted
+        status lines verbatim (INFO), progress lines as counts per verb (INFO), stderr
+        as a line count (WARNING). Counts are logged at most once per
+        ``activity_log_interval`` and once more when the stream ends.
+        """
+        level = logging.WARNING if is_error else logging.INFO
+        digest = _Digest(
+            ("lines",) if is_error else _ACTIVITY_KEYS,
+            self._activity_log_interval,
+            self._clock,
+            (lambda c: self._log_errors(pid, c))
+            if is_error
+            else (lambda c: self._log_activity(pid, c)),
+        )
+        try:
+            while True:
+                wait = digest.wait_time()
+                if wait == 0:  # due while lines kept arriving
+                    digest.flush()
+                    wait = None
+                try:
+                    raw = await asyncio.wait_for(stream.readline(), wait)
+                except TimeoutError:  # quiet since the counts became due
+                    digest.flush()
+                    continue
+                except ValueError:  # over _STREAM_LIMIT; the reader skips the line
+                    logger.log(level, "ob[%d]: <overlong output line dropped>", pid)
+                    continue
+                if not raw:
+                    return
+                self._last_output_at = _now()
+                line = self._redact(raw.decode("utf-8", "replace").rstrip())
+                if not line.strip():
+                    continue
+                self._inspect(line, is_error=is_error)
+                if not is_error and line in _STATUS_LINES:
+                    logger.info("ob[%d]: %s", pid, line)
+                    continue
+                logger.debug("ob[%d]: %s", pid, line)
+                key = "lines" if is_error else _activity(line)
+                if key is not None:
+                    digest.add(key)
+        finally:
+            digest.flush()
+
+    @staticmethod
+    def _log_activity(pid: int, counts: dict[str, int]) -> None:
+        logger.info(
+            "ob[%d]: sync activity: %s",
+            pid,
+            " ".join(f"{key}={counts[key]}" for key in _ACTIVITY_KEYS),
+        )
+
+    @staticmethod
+    def _log_errors(pid: int, counts: dict[str, int]) -> None:
+        lines = counts["lines"]
+        logger.warning(
+            "ob[%d]: %d %s of error output withheld; enable DEBUG to see them",
+            pid,
+            lines,
+            "line" if lines == 1 else "lines",
+        )
 
     def _inspect(self, line: str, *, is_error: bool) -> None:
         if _AUTH_MARKER in line:
@@ -744,12 +906,18 @@ class SyncSupervisor:
 
     # --- helpers ------------------------------------------------------------------------
 
-    def _describe(self, command: str, result: _CmdResult) -> str:
+    def _cmd_failure(
+        self, command: str, result: _CmdResult, *, fatal: bool
+    ) -> _SyncFailure:
         if result.returncode is None:
-            return f"ob {command} timed out after {self._command_timeout:g}s"
-        detail = _first_line(result.stderr) or _first_line(result.stdout)
-        text = f"ob {command} failed (exit {result.returncode})"
-        return f"{text}: {detail}" if detail else text
+            return _SyncFailure(
+                f"ob {command} timed out after {self._command_timeout:g}s", fatal=fatal
+            )
+        return _SyncFailure(
+            f"ob {command} failed (exit {result.returncode})",
+            fatal=fatal,
+            detail=_first_line(result.stderr) or _first_line(result.stdout),
+        )
 
     def _redact(self, text: str) -> str:
         return redact(text, self._secrets)

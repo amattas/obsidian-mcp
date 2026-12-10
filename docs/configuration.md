@@ -67,6 +67,19 @@ When the HTTP server starts, a supervisor runs in the background. The server is 
 3. **Supervise**: transient failures back off from 2 s to 5 min. Credential or configuration failures (bad password, missing vault, expired subscription, missing native addon) go to `failed` and back off from 15 min to 6 h. A rejected token triggers one fresh login. All `ob` output is redacted before it is logged.
 4. **Stop** on shutdown: SIGTERM to the group, SIGKILL after 20 s.
 
+### Sync logging
+
+`ob` prints a line per file with the note's vault-relative path, and its errors often contain paths too. Note names are private and logs usually leave the host, so `ob`'s own lines are logged at DEBUG only. At INFO and above the supervisor logs:
+
+| Level | Record | When |
+|---|---|---|
+| INFO | `ob[<pid>]: sync activity: downloaded=N uploaded=N deleted=N` | At most once per 30 s while files move, and once when `ob` exits. Counts lines that start with `Downloading`, `Uploading` and `Deleting` / `Removing local-only` |
+| INFO | `ob[<pid>]: <status>` | Only these exact `ob` lines: `Starting sync:`, `Waiting to connect to server`, `Connecting...`, `Connection successful. Detecting changes...`, `Disconnected from server`, `Fully synced`, `Received signal to shut down...` |
+| WARNING | `ob[<pid>]: N lines of error output withheld; enable DEBUG to see them` | Same rate as the activity summary |
+| WARNING | `Obsidian sync <state>: <reason> (retrying in Ns)[; ob output withheld, enable DEBUG to see it]` | Each back-off. The reason is the supervisor's own wording (exit code, expired subscription, rejected token, ...) |
+
+Any other `ob` line, including `ob login` and `ob sync-setup` output, is DEBUG-only. `sync_status()` still returns the full `last_error`, `ob`'s detail included, to the authenticated client. The full per-file record stays in `sync.log` on the volume (below).
+
 ### Sync states
 
 | State | Meaning |
@@ -104,7 +117,7 @@ A shutdown can take about 37 s (10 s uvicorn graceful shutdown, then up to 20 s 
 
 - **Secrets at rest**: the `ob` state directory holds the account token and the derived vault encryption key. Anyone who can read that volume can read the vault. Protect it like the passwords themselves.
 - **Key in the URL**: the API key and its hash are part of the endpoint path. Use HTTPS only, keep access logs off, and make sure proxies in front do not log paths. The server disables uvicorn's access log. If it is turned on anyway (or `--log-level trace`), uvicorn's loggers print a request target only when it is exactly `/app/health`; every other target, including its query string, is shown as `[REDACTED]`, and the scope's query string, root path and headers are always hidden. Other free-text log messages and tracebacks only have the exact key and hash masked (case-insensitively, also when percent-encoded).
-- **DEBUG logging is not for production**: with `DEBUG=true`, the vault service logs the paths it is given and `sse_starlette` logs every response chunk, so anything a client puts into a tool argument, its own key included, can end up in the log.
+- **DEBUG logging is not for production**: with `DEBUG=true`, the vault service logs the paths it is given, the sync supervisor logs every `ob` output line (note paths included), and `sse_starlette` logs every response chunk, so anything a client puts into a tool argument, its own key included, can end up in the log. Without it, the sync supervisor and the link index log no note names (see [Sync logging](#sync-logging)); a traceback of an unexpected error can still contain one.
 - **Credentials in the environment**: the account and vault passwords come from the environment and reach `ob` on stdin. Only the email and the short-lived TOTP code appear in the process list during login. Remove them once the volume is linked.
 - **One sync client per device**: do not run the Obsidian desktop app's Sync and headless sync on the same device; they would sync the same files against each other.
 - **Tool access is full read/write** to the vault (dot-folders excepted). Treat the endpoint URL as a credential.

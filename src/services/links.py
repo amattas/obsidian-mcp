@@ -62,6 +62,15 @@ _MAX_DIR_FDS = 32
 _REPLACED_ERRNOS = frozenset({errno.ELOOP, errno.EMLINK, errno.ENOTDIR})
 
 
+def _log_skipped(level: int, what: str, rel: str, why: str | None) -> None:
+    """Log a scan problem at ``level`` without the entry's name, which is DEBUG-only:
+    note and folder names are private and logs leave the host (DECISIONS.md 11)."""
+    where = "a vault entry" if rel else "the vault root"
+    logger.log(level, "%s %s: %s", what, where, why)
+    if rel:
+        logger.debug("%s %s: %s", what, rel, why)
+
+
 class NoteNotFoundError(LookupError):
     """The requested path is not in the index."""
 
@@ -603,7 +612,7 @@ class LinkIndex:
             with os.scandir(fd) as it:
                 return [e for e in it if not e.name.startswith(".")]
         except OSError as exc:
-            logger.warning("cannot list %s: %s", rel or "the vault root", exc.strerror)
+            _log_skipped(logging.WARNING, "cannot list", rel, exc.strerror)
             return []
 
     @staticmethod
@@ -615,9 +624,11 @@ class LinkIndex:
             return None
         except OSError as exc:
             if exc.errno in _REPLACED_ERRNOS:
-                logger.info("skipping %s: replaced since it was listed", rel)
+                _log_skipped(
+                    logging.INFO, "skipping", rel, "replaced since it was listed"
+                )
             else:
-                logger.warning("cannot open %s: %s", rel, exc.strerror)
+                _log_skipped(logging.WARNING, "cannot open", rel, exc.strerror)
             return None
 
     def _files(self, folder: _Folder) -> Iterator[tuple[int, str, str, os.stat_result]]:
@@ -638,7 +649,7 @@ class LinkIndex:
             except FileNotFoundError:
                 continue  # removed by sync since the listing
             except OSError as exc:
-                logger.warning("cannot stat %s: %s", rel, exc.strerror)
+                _log_skipped(logging.WARNING, "cannot stat", rel, exc.strerror)
                 continue
             if stat.S_ISREG(info.st_mode):  # not symlinks, FIFOs, sockets
                 yield fd, name, rel, info
@@ -759,7 +770,7 @@ class LinkIndex:
         except OSError as exc:
             if exc.errno in _REPLACED_ERRNOS:
                 return None  # replaced by a symlink since it was listed
-            logger.warning("cannot read %s: %s", rel, exc.strerror)
+            _log_skipped(logging.WARNING, "cannot read", rel, exc.strerror)
             return name_only
         with os.fdopen(fd, "rb") as handle:
             info = os.fstat(handle.fileno())
