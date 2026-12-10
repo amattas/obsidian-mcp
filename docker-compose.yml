@@ -1,6 +1,9 @@
 # Local run of the image, hardened like the Helm chart (read-only root, /tmp tmpfs,
 # uid 1000, state on the /data volume). Secrets (MCP_API_KEY, MD5_SALT, OBSIDIAN_*)
 # go in a git-ignored .env next to this file; see README "Run with Docker".
+# MCP_API_KEY is required: inside the container the server binds HOST=0.0.0.0 (the
+# image default), and without a key it refuses any non-loopback bind and exits 1.
+# The host-side port stays bound to 127.0.0.1 either way.
 services:
   obsidian-mcp:
     build: .

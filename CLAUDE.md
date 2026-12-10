@@ -47,7 +47,7 @@ conda run -n obsidian-mcp pip install -r requirements-docs.txt   # once
 conda run -n obsidian-mcp zensical build --clean                 # site/ (git-ignored)
 ```
 
-Run locally without sync: `VAULT_PATH=... OBSIDIAN_SYNC_ENABLED=false MCP_API_KEY=... python -m src.server_remote`.
+Run locally without sync: `VAULT_PATH=... OBSIDIAN_SYNC_ENABLED=false HOST=127.0.0.1 MCP_API_KEY="$(openssl rand -hex 32)" python -m src.server_remote` (never an example key; without a key the server refuses any non-loopback HOST).
 
 ## Conventions
 

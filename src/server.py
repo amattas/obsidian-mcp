@@ -1212,13 +1212,18 @@ def sync_status_tool() -> dict[str, Any]:
     return sync_status()
 
 
-if __name__ == "__main__":
-    # Run the MCP server
+def main() -> None:
+    """stdio only. HTTP is served by server_remote, which applies the path auth and
+    the bind check; an explicit transport also wins over FASTMCP_TRANSPORT, which
+    could otherwise come from the environment or a .env loaded above."""
     logger.info("Starting ObsidianMCP server...")
 
     # Initialize services
     initialize_services()
 
-    # Run the server using stdio transport (Obsidian sync is not supervised here;
-    # the HTTP server in server_remote.py runs it)
-    mcp.run()
+    # Obsidian sync is not supervised here; the HTTP server in server_remote.py runs it
+    mcp.run(transport="stdio")
+
+
+if __name__ == "__main__":
+    main()

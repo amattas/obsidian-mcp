@@ -2,7 +2,12 @@
 
 import asyncio
 import importlib.util
+import io
 import logging
+import os
+import socket
+import subprocess
+import sys
 import threading
 import time
 import urllib.parse
@@ -14,7 +19,9 @@ from typing import Any
 
 import httpx2
 import pytest
+import uvicorn
 from fastapi import FastAPI
+from starlette.applications import Starlette
 from starlette.testclient import TestClient
 from uvicorn.logging import TRACE_LOG_LEVEL, AccessFormatter, DefaultFormatter
 from uvicorn.middleware.message_logger import MessageLoggerMiddleware
@@ -35,6 +42,8 @@ KEY = "test-api-key_0123456789"
 SALT = "pepper"
 HASH = verify_auth.calculate_mcp_url(KEY, "testserver", False, SALT)["api_key_hash"]
 MCP_PATH = f"/app/{KEY}/{HASH}/mcp"
+# Captured before the autouse fixture replaces it with a recorder.
+REAL_SLEEP = server_remote._sleep
 
 INITIALIZE = {
     "jsonrpc": "2.0",
@@ -89,8 +98,35 @@ def _invalid_sync_config() -> FakeSupervisor:
 
 
 @pytest.fixture(autouse=True)
+def tarpit_calls(monkeypatch: pytest.MonkeyPatch) -> list[float]:
+    """Replace the tarpit sleep with a recorder: no delay, but every call is seen."""
+    calls: list[float] = []
+
+    async def record(seconds: float) -> None:
+        calls.append(seconds)
+
+    monkeypatch.setattr(server_remote, "_sleep", record)
+    return calls
+
+
+@pytest.fixture(autouse=True)
+def fresh_log_redaction(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
+    """Each test starts with a redaction filter that knows no secret.
+
+    The filter and the record factory are process-global: without this a secret
+    registered by an earlier test would keep redacting and hide a missing
+    installation in a later one.
+    """
+    monkeypatch.setattr(
+        server_remote, "_redacting_filter", server_remote._SecretRedactingFilter()
+    )
+    factory = logging.getLogRecordFactory()
+    yield
+    logging.setLogRecordFactory(factory)
+
+
+@pytest.fixture(autouse=True)
 def _isolated(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
-    monkeypatch.setattr(server_remote, "TARPIT_SECONDS", 0)
     monkeypatch.setenv("VAULT_PATH", str(tmp_path / "vault"))
     monkeypatch.delenv("MAX_FILE_BYTES", raising=False)
     for name in ("_vault", "_link_index", "_sync_supervisor"):
@@ -102,12 +138,17 @@ def running(
     api_key: str | None = KEY,
     salt: str = SALT,
     supervisor_factory: Callable[[], Any] | None = None,
+    base_url: str = "http://testserver",
+    **app_kwargs: Any,
 ) -> Iterator[TestClient]:
     supervisor = FakeSupervisor()
     app = server_remote.create_app(
-        api_key, salt, supervisor_factory=supervisor_factory or (lambda: supervisor)
+        api_key,
+        salt,
+        supervisor_factory=supervisor_factory or (lambda: supervisor),
+        **app_kwargs,
     )
-    with TestClient(app, raise_server_exceptions=False) as client:
+    with TestClient(app, base_url=base_url, raise_server_exceptions=False) as client:
         yield client
 
 
@@ -126,15 +167,33 @@ def assert_security_headers(response: httpx2.Response) -> None:
     assert "x-powered-by" not in response.headers
 
 
-@pytest.mark.parametrize("salt", ["", SALT, "s@lt with spaces/and:colons"])
-def test_url_from_verify_auth_reaches_mcp_endpoint(salt: str) -> None:
-    url = verify_auth.calculate_mcp_url(KEY, "testserver", False, salt)["endpoints"][
-        "mcp"
-    ]
-    with running(salt=salt) as client:
+ODD_SALT = "s@lt with spaces/and:colons"
+
+
+@pytest.mark.parametrize(
+    ("server_salt", "client_salt", "status"),
+    [
+        ("", "", 200),
+        (SALT, SALT, 200),
+        (ODD_SALT, ODD_SALT, 200),
+        (SALT, "", 404),
+        ("", SALT, 404),
+        (SALT, SALT + "x", 404),
+    ],
+    ids=["unsalted", "salted", "odd-salt", "salt-dropped", "salt-added", "changed"],
+)
+def test_url_from_verify_auth_reaches_mcp_only_with_the_server_salt(
+    tarpit_calls: list[float], server_salt: str, client_salt: str, status: int
+) -> None:
+    url = verify_auth.calculate_mcp_url(KEY, "testserver", False, client_salt)[
+        "endpoints"
+    ]["mcp"]
+    with running(salt=server_salt) as client:
         response = client.post(url, json=INITIALIZE, headers=MCP_HEADERS)
-    assert response.status_code == 200
-    assert '"ObsidianMCP"' in response.text
+    assert response.status_code == status
+    assert ('"ObsidianMCP"' in response.text) is (status == 200)
+    # A wrong salt is a wrong hash: tarpitted for the full, unpatched duration.
+    assert tarpit_calls == ([] if status == 200 else [30.0])
 
 
 @pytest.mark.parametrize(
@@ -159,10 +218,12 @@ def test_url_from_verify_auth_reaches_mcp_endpoint(salt: str) -> None:
 )
 @pytest.mark.parametrize("init_fails", [False, True])
 def test_unknown_paths_404_without_leaking_secrets(
-    monkeypatch: pytest.MonkeyPatch, path: str, tarpitted: bool, init_fails: bool
+    monkeypatch: pytest.MonkeyPatch,
+    tarpit_calls: list[float],
+    path: str,
+    tarpitted: bool,
+    init_fails: bool,
 ) -> None:
-    delay = 0.2
-    monkeypatch.setattr(server_remote, "TARPIT_SECONDS", delay)
     init_calls: list[int] = []
 
     def initialize() -> None:
@@ -174,15 +235,20 @@ def test_unknown_paths_404_without_leaking_secrets(
     # Only a request carrying the right key and hash reaches the services.
     authenticated = path.startswith(f"/app/{KEY}/{HASH}/")
     with running() as client:
-        started = time.monotonic()
         response = client.post(path, json=INITIALIZE, headers=MCP_HEADERS)
-        elapsed = time.monotonic() - started
     assert response.status_code == (503 if authenticated and init_fails else 404)
     assert_no_secrets(response)
-    assert (elapsed >= delay) is tarpitted
+    assert tarpit_calls == ([30.0] if tarpitted else [])
     assert bool(init_calls) is authenticated
     if tarpitted:
         assert response.content == b""
+
+
+def test_tarpit_really_sleeps_for_thirty_seconds() -> None:
+    # The recorder above proves the call and its argument; this proves what is
+    # being called, so a no-op sleep or a shorter delay cannot pass the suite.
+    assert REAL_SLEEP is asyncio.sleep
+    assert server_remote.TARPIT_SECONDS == 30.0
 
 
 @pytest.mark.parametrize(
@@ -293,23 +359,128 @@ def test_failed_init_returns_503_and_retries(tmp_path: Path) -> None:
     assert vault.is_dir()
 
 
-def test_no_key_falls_back_to_unauthenticated_mcp(
-    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+# create_app() gets HOST as main() normalized it; other spellings: see the main tests.
+@pytest.mark.parametrize("host", ["127.0.0.1", "127.8.9.10", "::1", "localhost"])
+def test_no_key_serves_unauthenticated_mcp_on_loopback(
+    caplog: pytest.LogCaptureFixture, tarpit_calls: list[float], host: str
 ) -> None:
-    monkeypatch.setattr(server_remote, "TARPIT_SECONDS", 30)
-    with caplog.at_level(logging.WARNING), running(api_key=None) as client:
+    with caplog.at_level(logging.WARNING), running(api_key=None, host=host) as client:
         mcp = client.post("/mcp", json=INITIALIZE, headers=MCP_HEADERS)
         health = client.get("/app/health")
-        started = time.monotonic()
         missing = client.post("/app/nope/nope/mcp")
-        elapsed = time.monotonic() - started
     assert mcp.status_code == 200
     assert '"ObsidianMCP"' in mcp.text
     assert health.json()["sync"] == "running"
     assert_security_headers(mcp)
     assert missing.status_code == 404
-    assert elapsed < 5  # nothing to brute-force, so no tarpit
+    assert tarpit_calls == []  # nothing to brute-force, so no tarpit
     assert "UNAUTHENTICATED" in caplog.text
+
+
+@pytest.mark.parametrize(
+    ("api_key", "app_kwargs"),
+    [
+        (None, {}),  # the default bind (HOST unset) is all interfaces
+        (None, {"host": "0.0.0.0"}),
+        ("", {"host": "0.0.0.0"}),  # MCP_API_KEY= (empty) means no key
+        (None, {"host": "::"}),
+        (None, {"host": "192.168.1.10"}),
+        (None, {"host": "example.com"}),
+        (None, {"host": ""}),
+        # Loopback in theory, but deliberately refused: whether the mapped form is
+        # reachable depends on dual-stack settings, and a zone id is never needed.
+        (None, {"host": "::ffff:127.0.0.1"}),
+        (None, {"host": "::1%lo0"}),
+        # The check takes HOST exactly as it will be bound (main() normalizes it
+        # once): a spelling uvicorn could not bind is never loopback.
+        (None, {"host": "[::1]"}),
+        (None, {"host": "[[::1]]"}),
+        (None, {"host": " 127.0.0.1"}),
+    ],
+    ids=[
+        "default",
+        "any-v4",
+        "empty-key",
+        "any-v6",
+        "lan",
+        "hostname",
+        "empty-host",
+        "v4-mapped",
+        "zone-id",
+        "brackets-not-normalized",
+        "double-brackets",
+        "whitespace-not-normalized",
+    ],
+)
+def test_no_key_refuses_a_non_loopback_bind(
+    api_key: str | None, app_kwargs: dict[str, str]
+) -> None:
+    with pytest.raises(SystemExit) as exc:
+        server_remote.create_app(api_key, SALT, **app_kwargs)
+    message = str(exc.value.code)
+    assert message.startswith("Refusing to start: MCP_API_KEY is not set")
+    # It names what to set: a key, or a loopback HOST.
+    assert "Set MCP_API_KEY" in message and "HOST=127.0.0.1" in message
+
+
+@pytest.mark.parametrize("init_fails", [False, True], ids=["init-ok", "init-fails"])
+@pytest.mark.parametrize(
+    ("api_key", "headers", "rejected"),
+    [
+        (None, {"Host": "127.0.0.1:8080"}, None),
+        (None, {"Host": "localhost:8080", "Origin": "http://localhost:3000"}, None),
+        (None, {"Host": "attacker.example"}, 421),  # DNS rebinding
+        (None, {"Host": "127.0.0.1:8080", "Origin": "https://attacker.example"}, 403),
+        (None, {"Host": "127.0.0.1:8080", "Origin": "null"}, 403),  # sandboxed page
+        # A keyed server behind a local reverse proxy keeps the public Host header.
+        (KEY, {"Host": "mcp.example.com", "Origin": "https://mcp.example.com"}, None),
+    ],
+    ids=[
+        "loopback-host",
+        "loopback-origin",
+        "rebound-host",
+        "foreign-origin",
+        "null-origin",
+        "keyed",
+    ],
+)
+def test_host_origin_guard_only_without_key_and_before_initialization(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    api_key: str | None,
+    headers: dict[str, str],
+    rejected: int | None,
+    init_fails: bool,
+) -> None:
+    vault = tmp_path / "vault"  # VAULT_PATH (see _isolated)
+    if init_fails:
+        vault.write_text("not a directory")
+    init_calls: list[int] = []
+    real_initialize = server.initialize_services
+
+    def counting_initialize() -> None:
+        init_calls.append(1)
+        real_initialize()
+
+    monkeypatch.setattr(server, "initialize_services", counting_initialize)
+    path = MCP_PATH if api_key else "/mcp"
+    # The ASGI server address is loopback, as it is for any keyless bind.
+    with running(
+        api_key=api_key, host="127.0.0.1", base_url="http://127.0.0.1:8080"
+    ) as client:
+        response = client.post(
+            path, json=INITIALIZE, headers={**MCP_HEADERS, **headers}
+        )
+        health = client.get("/app/health", headers=headers)
+    # A rejected request gets the same answer whether or not initialization would
+    # work, and never triggers it (no retry, no error log, no vault directory).
+    # Keyed mode keeps its order: authenticated requests initialize, 503 on failure.
+    assert response.status_code == (rejected or (503 if init_fails else 200))
+    assert health.status_code == (rejected or 200)
+    assert init_calls == ([] if rejected else [1])
+    assert vault.is_dir() is (rejected is None and not init_fails)
+    assert_security_headers(response)
+    assert_security_headers(health)
 
 
 @pytest.mark.parametrize(
@@ -320,9 +491,25 @@ def test_no_key_falls_back_to_unauthenticated_mcp(
         ("dots.key.0123456789", "exit"),
         ("semi;colon0123456789", "exit"),
         ("pct%2e%2e0123456789", "exit"),
+        ("newline-0123456789\n", "exit"),
+        ("unicodeé٣-0123456789", "exit"),  # str.isalnum() accepts these
+        ("fullwidth１２-0123456789", "exit"),
         ("---___", "exit"),
         ("short-key", "warn"),
         (KEY, "ok"),
+    ],
+    ids=[
+        "slash",
+        "space",
+        "dots",
+        "semicolon",
+        "percent",
+        "trailing-newline",
+        "non-ascii-letter-and-digit",
+        "fullwidth-digits",
+        "no-alnum",
+        "short",
+        "valid",
     ],
 )
 def test_api_key_validation(
@@ -332,7 +519,10 @@ def test_api_key_validation(
         if outcome == "exit":
             with pytest.raises(SystemExit) as exc:
                 server_remote.create_app(api_key, SALT)
-            assert exc.value.code == 1
+            # SystemExit(message): printed to stderr, exit status 1; never the key.
+            message = str(exc.value.code)
+            assert "MCP_API_KEY" in message and "invalid characters" in message
+            assert api_key.strip() not in message
         else:
             assert isinstance(server_remote.create_app(api_key, SALT), FastAPI)
     assert ("too short" in caplog.text) is (outcome == "warn")
@@ -349,6 +539,167 @@ def test_lifespan_starts_and_stops_supervisor() -> None:
         response = client.post(MCP_PATH, json=INITIALIZE, headers=MCP_HEADERS)
         assert response.status_code == 200
     assert (supervisor.started, supervisor.stopped) == (1, 1)
+
+
+def test_no_asgi_app_is_built_at_import() -> None:
+    # A module-level app would let `uvicorn src.server_remote:app --host 0.0.0.0`
+    # serve without the bind check; main() is the only start path.
+    assert not [
+        name
+        for name, value in vars(server_remote).items()
+        if isinstance(value, Starlette)
+    ]
+
+
+_SERVER_ENV = ("MCP_API_KEY", "MD5_SALT", "HOST", "PORT")
+
+
+@pytest.mark.parametrize(
+    ("env", "host", "port"),
+    [
+        ({"MCP_API_KEY": KEY, "MD5_SALT": SALT}, "0.0.0.0", 8080),
+        ({"MCP_API_KEY": KEY, "HOST": "", "PORT": "9001"}, "0.0.0.0", 9001),
+        ({"HOST": "127.0.0.1"}, "127.0.0.1", 8080),  # keyless on loopback
+        # HOST is normalized once (trimmed, lower case, one pair of IPv6 brackets
+        # dropped), and that one value is checked, test-bound, logged and bound.
+        ({"HOST": "[::1]"}, "::1", 8080),
+        ({"HOST": "LOCALHOST"}, "localhost", 8080),
+        ({"HOST": " 127.0.0.1 ", "PORT": " 9002 "}, "127.0.0.1", 9002),
+        ({"HOST": "\t[::1]\n"}, "::1", 8080),
+        ({"MCP_API_KEY": KEY, "HOST": "[::]"}, "::", 8080),
+    ],
+    ids=[
+        "keyed-defaults",
+        "empty-host-means-default",
+        "keyless-loopback",
+        "keyless-bracketed-v6",
+        "keyless-uppercase",
+        "keyless-padded",
+        "keyless-padded-bracketed-v6",
+        "keyed-bracketed-v6",
+    ],
+)
+def test_main_builds_the_app_from_env_and_never_logs_secrets(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    env: dict[str, str],
+    host: str,
+    port: int,
+) -> None:
+    for name in _SERVER_ENV:
+        monkeypatch.delenv(name, raising=False)
+    for name, value in env.items():
+        monkeypatch.setenv(name, value)
+    events: list[tuple[Any, ...]] = []
+    monkeypatch.setattr(
+        server_remote, "_check_bindable", lambda h, p: events.append(("check", h, p))
+    )
+    monkeypatch.setattr(
+        uvicorn, "run", lambda app, **kw: events.append(("run", app, kw))
+    )
+    caplog.set_level(logging.INFO)
+    server_remote.main()
+    [check, (_, app, kwargs)] = events
+    assert check == ("check", host, port)  # test-bound before uvicorn starts
+    assert isinstance(app, FastAPI)
+    assert (kwargs["host"], kwargs["port"]) == (host, port)
+    assert kwargs["access_log"] is False
+    # Logged URLs are well-formed, IPv6 literals in brackets.
+    base = f"http://[{host}]:{port}" if ":" in host else f"http://{host}:{port}"
+    assert f"{base}/app/health" in caplog.text
+    assert f"{base}/{'mcp' if 'MCP_API_KEY' not in env else 'app/'}" in caplog.text
+    assert KEY not in caplog.text
+    assert HASH not in caplog.text
+
+
+@pytest.fixture
+def held_port() -> Iterator[int]:
+    """A port that a socket of this test holds open (listening) on 127.0.0.1."""
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        sock.listen()
+        yield sock.getsockname()[1]
+
+
+def test_bind_check_leaves_no_socket_open(held_port: int) -> None:
+    with socket.socket() as probe:
+        probe.bind(("127.0.0.1", 0))
+        free = probe.getsockname()[1]
+    server_remote._check_bindable("127.0.0.1", free)
+    with socket.socket() as again:
+        again.bind(("127.0.0.1", free))  # nothing of the check is still bound
+    # Where localhost resolves to ::1 before 127.0.0.1 (macOS does), ::1 binds
+    # first and must be released when 127.0.0.1 then fails.
+    with pytest.raises(SystemExit) as exc:
+        server_remote._check_bindable("localhost", held_port)
+    assert str(exc.value.code).startswith(
+        f"Cannot listen on HOST='localhost' PORT={held_port}: "
+    )
+    resolved = [info[4][0] for info in socket.getaddrinfo("localhost", held_port)]
+    if "::1" in resolved:
+        with socket.socket(socket.AF_INET6) as again:
+            again.bind(("::1", held_port))
+
+
+@pytest.mark.parametrize(
+    ("env", "expected"),
+    [
+        ({}, "MCP_API_KEY is not set and HOST='0.0.0.0'"),  # the image's defaults
+        ({"HOST": "10.1.2.3"}, "HOST='10.1.2.3' is not a loopback address"),
+        ({"MCP_API_KEY": "bad/key-0123456789abcdef"}, "invalid characters"),
+        # Normalized once: "[[::1]]" becomes "[::1]", which is not loopback.
+        ({"HOST": "[[::1]]"}, "HOST='[::1]' is not a loopback address"),
+        ({"PORT": "eighty"}, "PORT must be an integer from 1 to 65535, got 'eighty'"),
+        ({"PORT": "65536"}, "PORT must be an integer from 1 to 65535, got '65536'"),
+        ({"PORT": "0"}, "PORT must be an integer from 1 to 65535, got '0'"),
+        (
+            {"MCP_API_KEY": KEY, "HOST": "127.0.0.1", "PORT": "{held_port}"},
+            "Cannot listen on HOST='127.0.0.1' PORT={held_port}: ",
+        ),
+        (
+            {"MCP_API_KEY": KEY, "HOST": "a" * 64 + ".example"},  # label > 63
+            "Cannot listen on HOST='" + "a" * 64 + ".example' PORT=8080: ",
+        ),
+    ],
+    ids=[
+        "no-key-default-host",
+        "no-key-lan",
+        "bad-key",
+        "double-brackets",
+        "port-not-a-number",
+        "port-too-high",
+        "port-zero",
+        "port-in-use",
+        "label-too-long",
+    ],
+)
+def test_entry_point_refuses_to_start(
+    tmp_path: Path, held_port: int, env: dict[str, str], expected: str
+) -> None:
+    env = {name: value.format(held_port=held_port) for name, value in env.items()}
+    expected = expected.format(held_port=held_port)
+    # Every server variable is set (empty means unset), so no .env file can fill
+    # one in; the module comes from this checkout.
+    child_env = {
+        **{k: v for k, v in os.environ.items() if k not in _SERVER_ENV},
+        **dict.fromkeys(_SERVER_ENV, ""),
+        **env,
+        "PYTHONPATH": str(Path(__file__).parent.parent),
+    }
+    result = subprocess.run(
+        [sys.executable, "-m", "src.server_remote"],
+        cwd=tmp_path,
+        env=child_env,
+        capture_output=True,
+        text=True,
+        timeout=60,
+        check=False,
+    )
+    assert result.returncode == 1
+    assert expected in result.stderr
+    assert "Traceback" not in result.stderr
+    if env.get("MCP_API_KEY"):
+        assert env["MCP_API_KEY"] not in result.stderr
 
 
 class UvicornAccessLog:
@@ -499,6 +850,167 @@ def test_key_and_hash_never_logged(
         for form in forms:
             folded = form.casefold()
             assert not [run for run in SECRET_RUNS if run in folded], form
+
+
+@contextmanager
+def late_fastmcp_handler(monkeypatch: pytest.MonkeyPatch) -> Iterator[io.StringIO]:
+    """A handler added after startup to FastMCP's logger, which does not propagate."""
+    fastmcp_logger = logging.getLogger("fastmcp")
+    monkeypatch.setattr(fastmcp_logger, "propagate", False)
+    stream = io.StringIO()
+    late = logging.StreamHandler(stream)
+    late.setFormatter(logging.Formatter("%(name)s %(message)s"))
+    fastmcp_logger.addHandler(late)
+    try:
+        yield stream
+    finally:
+        fastmcp_logger.removeHandler(late)
+
+
+@pytest.mark.parametrize("name", ["fastmcp", "fastmcp.server.http"])
+def test_records_on_any_logger_and_late_handlers_are_redacted(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], name: str
+) -> None:
+    server_remote.create_app(KEY, SALT, supervisor_factory=FakeSupervisor)
+    log = logging.getLogger(name)
+    with late_fastmcp_handler(monkeypatch) as stream:
+        log.warning("request for %s", MCP_PATH)
+        log.warning("raw %s", MCP_PATH.encode())
+        log.warning(f"inline {MCP_PATH}")
+        log.warning("%r", {"path": _encoded(MCP_PATH)})
+        try:
+            raise RuntimeError(f"failed on {MCP_PATH}")
+        except RuntimeError:
+            log.exception("handler crashed")
+    late_text = stream.getvalue()
+    assert late_text.count(R) >= 5, late_text
+    assert "handler crashed" in late_text
+    # FastMCP's own handlers (Rich) write to stderr.
+    for form in (late_text, capsys.readouterr().err):
+        folded = form.casefold()
+        assert not [run for run in SECRET_RUNS if run in folded], form
+
+
+def test_redaction_failure_drops_the_record_content(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    server_remote.create_app(KEY, SALT, supervisor_factory=FakeSupervisor)
+
+    def broken(record: logging.LogRecord) -> bool:
+        raise RuntimeError("filter bug")
+
+    monkeypatch.setattr(server_remote._redacting_filter, "filter", broken)
+    with late_fastmcp_handler(monkeypatch) as stream:
+        try:
+            raise RuntimeError(f"failed on {MCP_PATH}")
+        except RuntimeError:
+            logging.getLogger("fastmcp").exception("request for %s", MCP_PATH)
+    assert stream.getvalue() == "fastmcp [log record dropped: redaction failed]\n"
+
+
+STACK_HEADER = "Stack (most recent call last):\n"
+
+
+class _Unprintable:
+    def __str__(self) -> str:
+        raise RuntimeError("no text")
+
+
+def _with_stack(log: logging.Logger) -> None:
+    # Logger._log hands stack_info to the record factory; build it the same way.
+    stack = f'{STACK_HEADER}  File "{MCP_PATH}", line 1'
+    factory = logging.getLogRecordFactory()
+    log.handle(
+        factory(log.name, logging.WARNING, __file__, 1, "stack", (), None, None, stack)
+    )
+
+
+SCOPE_LIKE = {"type": "http", "path": f"/app/{NEAR_KEY}", "headers": [(b"a", b"b")]}
+
+
+@pytest.mark.parametrize(
+    ("emit", "expected"),
+    [
+        (
+            lambda log: log.warning("payload %s", {"path": ["a", "b"]}),
+            "payload {'path': ['a', 'b']}",
+        ),
+        (
+            lambda log: log.warning(
+                '%s - "%s %s HTTP/%s" %d', "c:1", "GET", ["x"], "1.1", 200
+            ),
+            'c:1 - "GET [REDACTED] HTTP/1.1" 200',
+        ),
+        (
+            lambda log: log.warning("moved %(path)s", {"path": "notes/a.md"}),
+            "moved notes/a.md",
+        ),
+        (
+            lambda log: log.warning("%s %s", "payload", {"path": "notes/a.md"}),
+            "payload {'path': 'notes/a.md'}",
+        ),
+        (
+            lambda log: log.warning("moved %(path)s", {"path": MCP_PATH}),
+            "moved /app/[REDACTED]/[REDACTED]/mcp",
+        ),
+        (
+            lambda log: log.warning("%s %s", "payload", {"path": MCP_PATH}),
+            "payload {'path': '/app/[REDACTED]/[REDACTED]/mcp'}",
+        ),
+        (
+            lambda log: log.warning("%s %s", "scope", SCOPE_LIKE),
+            "scope {'type': 'http', 'path': '[REDACTED]', 'headers': '[REDACTED]'}",
+        ),
+        (lambda log: log.warning(_Unprintable()), "<unprintable _Unprintable>"),
+        (
+            _with_stack,
+            "stack\n"
+            + STACK_HEADER
+            + '  File "/app/[REDACTED]/[REDACTED]/mcp", line 1',
+        ),
+    ],
+    ids=[
+        "unhashable-in-mapping",
+        "unhashable-request-target",
+        "path-without-secret",
+        "path-without-secret-in-tuple",
+        "path-with-secret",
+        "path-with-secret-in-tuple",
+        "asgi-scope-still-allowlisted",
+        "unprintable-msg",
+        "stack-info",
+    ],
+)
+def test_redaction_is_total_and_masks_only_secrets(
+    monkeypatch: pytest.MonkeyPatch,
+    emit: Callable[[logging.Logger], None],
+    expected: str,
+) -> None:
+    server_remote.create_app(KEY, SALT, supervisor_factory=FakeSupervisor)
+    with late_fastmcp_handler(monkeypatch) as stream:
+        emit(logging.getLogger("fastmcp"))
+    assert stream.getvalue() == f"fastmcp {expected}\n"
+
+
+@pytest.mark.parametrize(
+    ("api_key", "redacted"),
+    [("info", False), ("abcdefg", False), ("abcdefgh", True), (KEY, True)],
+    ids=["4-chars", "7-chars", "8-chars", "normal"],
+)
+def test_keys_shorter_than_eight_characters_are_not_redacted(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    api_key: str,
+    redacted: bool,
+) -> None:
+    # Masking a 4-character key would mangle every line that contains the word.
+    with caplog.at_level(logging.WARNING, logger=server_remote.logger.name):
+        server_remote.create_app(api_key, SALT, supervisor_factory=FakeSupervisor)
+    with late_fastmcp_handler(monkeypatch) as stream:
+        logging.getLogger("fastmcp").warning("info: key %s", api_key)
+    shown = R if redacted else api_key
+    assert stream.getvalue() == f"fastmcp info: key {shown}\n"
+    assert ("not redacted from logs" in caplog.text) is (not redacted)
 
 
 def test_service_accessors_are_lazy_singletons(
