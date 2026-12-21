@@ -51,6 +51,7 @@ EXPECTED_TOOLS = {
     "update_memory": (False, True, True),
     "remove_memory": (False, True, True),
     "optimize_memories": (False, True, True),
+    "import_memory_file": (False, True, False),
     "install_memory": (True, None, True),
     "list_directory": (True, None, True),
     "get_vault_tree": (True, None, True),
@@ -119,7 +120,10 @@ def test_install_memory_advertises_sync_policy_without_writes(root, client, targ
     assert "search_memories" in server.mcp.instructions
     assert server.mcp.instructions in setup["block"]
     assert "snapshot_sha256" in setup["block"]
-    assert "stop sync" in setup["block"]
+    assert "blocking" in setup["block"]
+    assert "stop sync" not in setup["block"]
+    assert "import_memory_file" in setup["block"]
+    assert "memory_id and sha256 with each native copy" in setup["block"]
     assert "approval" in setup["instructions"]
     assert not list(root.iterdir())
 
@@ -159,6 +163,24 @@ def test_memory_tools_round_trip(root):
     assert server.search_memories(project=project, include_deleted=True)["memories"][0][
         "deleted"
     ]
+
+
+def test_import_memory_file_round_trip(root):
+    write(root, {"Agents/Memories/preferences.md": "Use npm"})
+    issues = server.search_memories()["issues"]
+    assert [(i["file"], i["blocking"]) for i in issues] == [("preferences.md", False)]
+    preview = server.import_memory_file("preferences.md", "global")
+    assert preview["ok"] and preview["imported"] is False
+    done = server.import_memory_file(
+        "preferences.md", "global", expected_sha256=preview["sha256"]
+    )
+    assert done["ok"] and done["imported"]
+    listed = server.search_memories()
+    assert listed["issues"] == [] and listed["memories"] == [done["memory"]]
+    again = server.import_memory_file(
+        "preferences.md", "global", expected_sha256=preview["sha256"]
+    )
+    assert again["error"]["code"] == "invalid_argument"
 
 
 # --------------------------------------------------------------------------- envelope

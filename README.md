@@ -45,6 +45,7 @@ Every tool returns a JSON object with `"ok": true` plus its payload, or `"ok": f
 | `update_memory` | Replace a memory at a known revision | destructive |
 | `remove_memory` | Clear content and retain a deletion marker | destructive |
 | `optimize_memories` | Find candidates, preview proposed changes or apply an approved preview | destructive on apply |
+| `import_memory_file` | Preview a non-record file in the memory folder, then adopt it as a memory | destructive on import |
 | `sync_status()` | State of the `ob sync` supervisor | read-only |
 
 Read-only tools are also marked idempotent.

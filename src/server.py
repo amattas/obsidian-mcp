@@ -60,13 +60,16 @@ logging.basicConfig(
 logger = logging.getLogger(__name__)
 
 _PAGE_POLICY = """If snapshot_sha256 changes between pages, discard the partial result and
-restart at offset 0. For unresolved issues, stop sync and report the issues.
-Only reconcile after a complete stable scan. Never infer deletion from absence."""
+restart at offset 0. Only reconcile after a complete stable scan. A blocking
+issue names one memory_id: leave that record's native copy unchanged and report
+it. A non-blocking issue is a file that is not a memory record: report it and
+offer import_memory_file. Never infer deletion from absence."""
 
 # Initialize MCP server
 _MEMORY_POLICY = f"""Use Obsidian as the authoritative shared memory. At session start and
 after reconnecting, call search_memories with include_deleted=true, paging
 through results to refresh relevant native copies and retire deleted ones.
+Keep memory_id and sha256 with each native copy so reconciliation matches by ID.
 {_PAGE_POLICY}
 Use the lowercase Git host/owner/repo without credentials, transport or .git
 as project, or an explicit stable project key. Without a known project use
@@ -650,6 +653,18 @@ def optimize_memories(
     return _run(
         "optimize_memories",
         lambda: get_memory_store().optimize(project, changes, apply, preview_sha256),
+    )
+
+
+def import_memory_file(
+    file: str,
+    scope: str,
+    project: str | None = None,
+    expected_sha256: str | None = None,
+) -> dict[str, Any]:
+    return _run(
+        "import_memory_file",
+        lambda: get_memory_store().import_file(file, scope, project, expected_sha256),
     )
 
 
@@ -1528,6 +1543,44 @@ def optimize_memories_tool(
     """MCP tool wrapper for optimize_memories."""
     edits = None if changes is None else [change.model_dump() for change in changes]
     return optimize_memories(project, edits, apply, preview_sha256)
+
+
+@mcp.tool(
+    name="import_memory_file",
+    description=f"""Adopt a non-record file reported as a non-blocking issue by
+search_memories (for example a hand-written profile.md) as a new memory. Call
+without expected_sha256 to preview its content, show it to the user and ask
+for approval and the scope, then call again with the preview's sha256. The
+original moves to the vault trash after the record is written.
+
+## Returns
+A preview (content, sha256, imported=false) or the new memory, imported=true
+and trash_path. `conflict` with current_sha256 means the file changed: preview
+again. `conflict` with memory_id means the memory was created but the original
+could not be moved: do not retry; ask the user to delete the original in
+Obsidian.
+
+## Related Tools
+search_memories, optimize_memories
+
+{_ERRORS_NOTE}""",
+    title="Import Memory File",
+    annotations={
+        "title": "Import Memory File",
+        "readOnlyHint": False,
+        "destructiveHint": True,
+        "idempotentHint": False,
+        "openWorldHint": False,
+    },
+)
+def import_memory_file_tool(
+    file: str,
+    scope: str,
+    project: str | None = None,
+    expected_sha256: str | None = None,
+) -> dict[str, Any]:
+    """MCP tool wrapper for import_memory_file."""
+    return import_memory_file(file, scope, project, expected_sha256)
 
 
 @mcp.tool(
