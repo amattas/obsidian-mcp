@@ -330,3 +330,29 @@ def test_snapshot_changes_on_edit_between_pages(store):
     assert before == store.search(offset=1)["snapshot_sha256"]
     store.update(a["memory_id"], "A", a["sha256"])
     assert before != store.search(offset=1)["snapshot_sha256"]
+
+
+@pytest.mark.parametrize(
+    ("name", "text", "issue"),
+    [
+        ("Memories.md", "%% Waypoint %%\n", None),
+        (
+            "Memories.md",
+            "Index\n%% Begin Waypoint %%\n- [[x]]\n%% End Waypoint %%\n",
+            None,
+        ),
+        ("Memories.md", "%% Begin Landmark %%\n%% End Landmark %%", None),
+        ("memories.md", "%% Waypoint %%", "foreign_file"),  # not the folder's name
+        ("Memories.md", "hand-written notes", "foreign_file"),
+        ("Other.md", "%% Waypoint %%", "foreign_file"),
+    ],
+)
+def test_waypoint_folder_note_is_expected(store, tmp_path, name, text, issue):
+    record = store.add("x", "global")
+    (tmp_path / "Agents/Memories" / name).write_text(text)
+    result = store.search()
+    assert [i["reason"] for i in result["issues"]] == ([issue] if issue else [])
+    assert result["memories"] == [record]
+    if issue is None:
+        with pytest.raises(ValueError):
+            store.import_file(name, "global")

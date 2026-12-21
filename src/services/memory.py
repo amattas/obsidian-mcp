@@ -16,6 +16,10 @@ _MAX_CONTENT = 16000
 _MAX_CANDIDATES = 100
 _META_KEYS = {"memory_id", "scope", "project", "updated", "deleted"}
 _YAML_LINE = re.compile(r"([a-z_]+):(?: (.*))?")
+# The Waypoint plugin keeps an index of the folder in a note named after it,
+# marked with one of these (Landmark is its variant that also lists subfolders).
+_FOLDER_NOTE = MEMORY_ROOT.rsplit("/", 1)[-1] + ".md"
+_WAYPOINT = re.compile(r"%% (?:Begin )?(?:Waypoint|Landmark) %%")
 type Record = dict[str, Any]
 
 
@@ -306,11 +310,22 @@ class MemoryStore:
                 continue
             if _ID.fullmatch(name[:-3]) and name.endswith(".md"):
                 ids.append(name[:-3])
+            elif name == _FOLDER_NOTE and self._is_waypoint(name):
+                continue
             elif _ID.fullmatch(name[:32].lower()):
                 issues.append(_issue(name, "sync_copy", name[:32].lower()))
             else:
                 issues.append(_issue(name, "foreign_file", None))
         return ids, issues
+
+    def _is_waypoint(self, name: str) -> bool:
+        """An expected Waypoint index, not a memory. Any other content in the
+        folder note stays a foreign_file so hand-written text is never hidden."""
+        try:
+            text = self._vault.read_text(f"{MEMORY_ROOT}/{name}").text
+        except VaultError:
+            return False
+        return _WAYPOINT.search(text) is not None
 
     def _scan(
         self, key: str | None, include_deleted: bool, query: str = ""

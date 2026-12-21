@@ -87,7 +87,7 @@ Records stay readable after a property edit in Obsidian: the server accepts the 
 
 ### Storage boundary
 
-The server reserves `Agents/Memories/` for memory records. Keep folder-note and template plugins out of that folder; any file they create appears as a `foreign_file` issue. Moving or deleting its parent through ordinary tools is blocked. Other notes under `Agents/` remain usable. Literal references in ordinary notes remain visible. Obsidian itself and clients with filesystem access can still read the files.
+The server reserves `Agents/Memories/` for memory records. The [Waypoint](https://github.com/IdreesInc/Waypoint) plugin works there: its folder note `Agents/Memories/Memories.md` (any note with that name containing a `%% Waypoint %%` or `%% Landmark %%` marker, or the block the plugin generates from it) is skipped, so it never shows up as an issue or as a memory. A note with that name and no marker, or files from other plugins, show up as `foreign_file`. Moving or deleting its parent through ordinary tools is blocked. Other notes under `Agents/` remain usable. Literal references in ordinary notes remain visible. Obsidian itself and clients with filesystem access can still read the files.
 
 A memory can contain up to 16,000 characters. The serialized Markdown file must also fit the configured vault byte limit. The folder holds up to 10,000 entries including deletion markers. Keep unrelated working files elsewhere. Memory writers sharing the same local vault serialize changes with an advisory lock.
 
