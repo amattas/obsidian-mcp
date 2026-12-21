@@ -6,7 +6,7 @@ The container image is built from the `Dockerfile` in this repository (see [Run 
 
 ## Features
 
-- **Shared agent memory** keeps global preferences and project knowledge in `Agents/Memories/`. Ordinary note tools skip this folder.
+- **Shared agent memory** keeps global preferences and project knowledge as readable notes in `Agents/Memories/` (any subfolder; notes you write there yourself are listed too, and agents adopt them before relying on them). Ordinary note tools skip this folder.
 - **Navigation**: folder listings, a compact tree of the whole vault, search by name/alias, content or tag
 - **Link graph**: outgoing links and backlinks resolved the way Obsidian resolves them, graph neighborhoods, tag counts
 - **Safe editing**: every read returns the file's SHA-256; edits accept it as `expected_sha256` and fail with `conflict` instead of overwriting a change made by sync
@@ -45,7 +45,6 @@ Every tool returns a JSON object with `"ok": true` plus its payload, or `"ok": f
 | `update_memory` | Replace a memory at a known revision | destructive |
 | `remove_memory` | Clear content and retain a deletion marker | destructive |
 | `optimize_memories` | Find candidates, preview proposed changes or apply an approved preview | destructive on apply |
-| `import_memory_file` | Preview a non-record file in the memory folder, then adopt it as a memory | destructive on import |
 | `sync_status()` | State of the `ob sync` supervisor | read-only |
 
 Read-only tools are also marked idempotent.

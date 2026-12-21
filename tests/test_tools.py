@@ -51,7 +51,6 @@ EXPECTED_TOOLS = {
     "update_memory": (False, True, True),
     "remove_memory": (False, True, True),
     "optimize_memories": (False, True, True),
-    "import_memory_file": (False, True, False),
     "install_memory": (True, None, True),
     "list_directory": (True, None, True),
     "get_vault_tree": (True, None, True),
@@ -80,7 +79,8 @@ def test_every_tool_is_registered_with_annotations():
     change = schema["properties"]["changes"]["anyOf"][0]["items"]
     if "$ref" in change:
         change = schema["$defs"][change["$ref"].split("/")[-1]]
-    assert set(change["required"]) == {"memory_id", "expected_sha256", "content"}
+    assert set(change["required"]) == {"expected_sha256", "content"}
+    assert {"memory_id", "path"} <= set(change["properties"])
     assert change["additionalProperties"] is False
     assert {t["type"] for t in change["properties"]["content"]["anyOf"]} == {
         "string",
@@ -122,21 +122,29 @@ def test_install_memory_advertises_sync_policy_without_writes(root, client, targ
     assert "snapshot_sha256" in setup["block"]
     assert "blocking" in setup["block"]
     assert "stop sync" not in setup["block"]
-    assert "import_memory_file" in setup["block"]
+    assert "import_memory_file" not in setup["block"]
     assert "memory_id and sha256 with each native copy" in setup["block"]
+    for guidance in (
+        "adopted=true",
+        "by path",
+        "never bulk-adopt",
+        "files lists each copy's path, sha256 and whether it is a deletion marker",
+        "never comes back",
+    ):
+        assert guidance in " ".join(setup["block"].split()), guidance
     assert "approval" in setup["instructions"]
     assert not list(root.iterdir())
 
 
 def test_memory_tools_round_trip(root):
     project = "example.org/org/repo"
-    added = server.add_memory("old", "project", project)
-    assert added["ok"]
+    added = server.add_memory("old", "project", project, "Lint", "repos")
+    assert added["ok"] and added["path"] == "repos/Lint.md"
     key, revision = added["memory_id"], added["sha256"]
     assert server.get_memory(key, project) == added
     assert server.search_memories("old")["memories"] == []
-    changed = server.update_memory(key, "new", revision, project)
-    assert changed["ok"]
+    changed = server.update_memory(key, "new", revision, project, "Lint rules")
+    assert changed["ok"] and changed["path"] == "repos/Lint rules.md"
     assert server.remove_memory(key, revision, project)["error"]["code"] == "conflict"
     changes = [
         {"memory_id": key, "expected_sha256": changed["sha256"], "content": None}
@@ -165,22 +173,39 @@ def test_memory_tools_round_trip(root):
     ]
 
 
-def test_import_memory_file_round_trip(root):
-    write(root, {"Agents/Memories/preferences.md": "Use npm"})
-    issues = server.search_memories()["issues"]
-    assert [(i["file"], i["blocking"]) for i in issues] == [("preferences.md", False)]
-    preview = server.import_memory_file("preferences.md", "global")
-    assert preview["ok"] and preview["imported"] is False
-    done = server.import_memory_file(
-        "preferences.md", "global", expected_sha256=preview["sha256"]
+def test_unadopted_memory_through_tools(root):
+    write(root, {"Agents/Memories/areas/home-lab.md": "Unraid"})
+    [found] = server.search_memories("unraid")["memories"]
+    assert (found["path"], found["memory_id"], found["adopted"]) == (
+        "areas/home-lab.md",
+        None,
+        False,
     )
-    assert done["ok"] and done["imported"]
-    listed = server.search_memories()
-    assert listed["issues"] == [] and listed["memories"] == [done["memory"]]
-    again = server.import_memory_file(
-        "preferences.md", "global", expected_sha256=preview["sha256"]
+    assert server.add_memory("x", "global", folder="Deleted")["error"]["code"] == (
+        "invalid_argument"
     )
-    assert again["error"]["code"] == "invalid_argument"
+
+    async def adopt():
+        async with fastmcp.Client(server.mcp) as client:
+            got = await client.call_tool("get_memory", {"path": found["path"]})
+            assert got.structured_content["content"] == "Unraid"
+            both = await client.call_tool(
+                "get_memory", {"path": found["path"], "memory_id": "a" * 32}
+            )
+            assert both.structured_content["error"]["code"] == "invalid_argument"
+            done = await client.call_tool(
+                "update_memory",
+                {
+                    "path": found["path"],
+                    "content": "Unraid",
+                    "expected_sha256": found["sha256"],
+                },
+            )
+            return done.structured_content
+
+    adopted = asyncio.run(adopt())
+    assert adopted["ok"] and adopted["adopted"]
+    assert server.get_memory(adopted["memory_id"])["path"] == "areas/home-lab.md"
 
 
 # --------------------------------------------------------------------------- envelope
