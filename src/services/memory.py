@@ -14,6 +14,8 @@ from .vault import MEMORY_ROOT, Vault, VaultError
 _ID = re.compile("[0-9a-f]{32}")
 _MAX_CONTENT = 16000
 _MAX_CANDIDATES = 100
+_META_KEYS = {"memory_id", "scope", "project", "updated", "deleted"}
+_YAML_LINE = re.compile(r"([a-z_]+):(?: (.*))?")
 type Record = dict[str, Any]
 
 
@@ -51,16 +53,56 @@ def _path(memory_id: str) -> str:
     return f"{MEMORY_ROOT}/{memory_id}.md"
 
 
+def _scalar(raw: str) -> Any:
+    """One YAML scalar as Obsidian's property editor writes it; nothing richer."""
+    value = raw.strip()
+    if value in ("", "null", "~"):
+        return None
+    if value in ("true", "false"):
+        return value == "true"
+    if value.startswith('"'):
+        decoded = json.loads(value)
+        if not isinstance(decoded, str):
+            raise ValueError("Invalid memory metadata")
+        return decoded
+    if value.startswith("'"):
+        if (
+            len(value) < 2
+            or not value.endswith("'")
+            or "'" in value[1:-1].replace("''", "")
+        ):
+            raise ValueError("Invalid memory metadata")
+        return value[1:-1].replace("''", "'")
+    if value[0] in "[{&*!|>%@`#" or " #" in value:
+        raise ValueError("Invalid memory metadata")
+    return value
+
+
+def _frontmatter(lines: list[str]) -> Any:
+    """Our one-line JSON form, or the block form Obsidian writes after an edit."""
+    if len(lines) == 1 and lines[0].startswith("{"):
+        return json.loads(lines[0])
+    meta: dict[str, Any] = {}
+    for line in lines:
+        match = _YAML_LINE.fullmatch(line)
+        if match is None or match[1] in meta:
+            raise ValueError("Invalid memory metadata")
+        meta[match[1]] = _scalar(match[2] or "")
+    return meta
+
+
 def _decode(memory_id: str, text: str, revision: str) -> Record:
-    # A JSON mapping is a YAML flow mapping; accept only the exact metadata
-    # schema we write, leaving the Markdown body entirely uninterpreted.
-    start, line, end, body = text.replace("\r\n", "\n").split("\n", 3)
-    meta = json.loads(line)
+    # Accept only the exact metadata schema we write, leaving the Markdown body
+    # entirely uninterpreted.
+    lines = text.replace("\r\n", "\n").split("\n")
+    if lines[0] != "---" or "---" not in lines[1:]:
+        raise ValueError("Invalid memory metadata")
+    end = lines.index("---", 1)
+    meta = _frontmatter(lines[1:end])
+    body = "\n".join(lines[end + 1 :])
     if (
-        start != "---"
-        or end != "---"
-        or not isinstance(meta, dict)
-        or set(meta) != {"memory_id", "scope", "project", "updated", "deleted"}
+        not isinstance(meta, dict)
+        or set(meta) != _META_KEYS
         or meta["memory_id"] != memory_id
         or not isinstance(meta["updated"], str)
         or datetime.fromisoformat(meta["updated"]).tzinfo is None
@@ -115,6 +157,30 @@ def _candidates(records: list[Record]) -> list[Record]:
     return results[:_MAX_CANDIDATES]
 
 
+def _issue(file: str, reason: str, memory_id: str | None) -> Record:
+    return {
+        "file": file,
+        "reason": reason,
+        "memory_id": memory_id,
+        "blocking": memory_id is not None,
+    }
+
+
+def _foreign_path(file: str) -> str:
+    if (
+        not isinstance(file, str)
+        or "/" in file
+        or "\\" in file
+        or file.startswith(".")
+        or not file.lower().endswith(".md")
+        # Same test as _inventory: a record, its upper-case spelling (the record
+        # itself on a case-insensitive filesystem) or a sync copy.
+        or _ID.fullmatch(file[:32].lower())
+    ):
+        raise ValueError("Name one foreign_file listed in search_memories issues")
+    return f"{MEMORY_ROOT}/{file}"
+
+
 class MemoryStore:
     """One Markdown file per stable ID. Removal replaces the body with a tombstone."""
 
@@ -162,6 +228,60 @@ class MemoryStore:
                 raise VaultError("too_large", "Memory directory at capacity")
             return self._save(uuid4().hex, key, _content(content), None)
 
+    def import_file(
+        self,
+        file: str,
+        scope: str,
+        project: str | None = None,
+        expected_sha256: str | None = None,
+    ) -> Record:
+        """Adopt a foreign file as a new record; without a revision, only preview.
+
+        The record is written before the original moves to the trash, so a
+        failure can leave a duplicate to review but never loses the text.
+        """
+        path = _foreign_path(file)
+        key = _project(project)
+        if scope != ("project" if key else "global"):
+            raise ValueError(
+                "Use global without a project, or project with a project key"
+            )
+        _, issues = self._inventory()
+        if not any(i["file"] == file and i["reason"] == "foreign_file" for i in issues):
+            raise ValueError("Name one foreign_file listed in search_memories issues")
+        if expected_sha256 is None:
+            found = self._vault.read_text(path)
+            _content(found.text)
+            return {
+                "file": file,
+                "content": found.text,
+                "sha256": found.sha256,
+                "imported": False,
+            }
+        with self._vault.memory_write_lock():
+            found = self._vault.read_text(path)
+            if found.sha256 != expected_sha256:
+                raise VaultError(
+                    "conflict",
+                    "File changed; preview it again before importing",
+                    current_sha256=found.sha256,
+                )
+            if (
+                len(self._vault.list_directory(MEMORY_ROOT))
+                >= vault_module.MAX_LIST_ENTRIES
+            ):
+                raise VaultError("too_large", "Memory directory at capacity")
+            record = self._save(uuid4().hex, key, _content(found.text), None)
+            try:
+                moved = self._vault.delete(path)
+            except (VaultError, OSError) as exc:
+                raise VaultError(
+                    "conflict",
+                    "Imported, but the original was not moved; delete it in Obsidian",
+                    memory_id=record["memory_id"],
+                ) from exc
+        return {"imported": True, "memory": record, "trash_path": moved["trash_path"]}
+
     def _read(self, mid: str) -> Record:
         file = self._vault.read_text(_path(mid))
         try:
@@ -172,16 +292,24 @@ class MemoryStore:
             ) from exc
 
     def _inventory(self) -> tuple[list[str], list[Record]]:
+        """Split the folder into record IDs and issues.
+
+        A blocking issue names the one record it makes unsafe to reconcile or
+        edit; a foreign file (hand-written, or made by an Obsidian plugin) is
+        reported but never blocks, and import_file can adopt it.
+        """
         ids = []
         issues = []
         for entry in self._vault.list_directory(MEMORY_ROOT):
             name = entry["name"]
-            if not name.lower().endswith(".md"):
+            if entry["type"] != "file" or not name.lower().endswith(".md"):
                 continue
             if _ID.fullmatch(name[:-3]) and name.endswith(".md"):
                 ids.append(name[:-3])
+            elif _ID.fullmatch(name[:32].lower()):
+                issues.append(_issue(name, "sync_copy", name[:32].lower()))
             else:
-                issues.append({"file": name, "reason": "unrecognized_or_sync_conflict"})
+                issues.append(_issue(name, "foreign_file", None))
         return ids, issues
 
     def _scan(
@@ -193,7 +321,8 @@ class MemoryStore:
             try:
                 item = self._read(mid)
             except VaultError as exc:
-                issues.append({"file": mid + ".md", "reason": exc.code})
+                reason = "malformed" if exc.code == "conflict" else exc.code
+                issues.append(_issue(mid + ".md", reason, mid))
                 continue
             if item["project"] not in (None, key) or (
                 item["deleted"] and not include_deleted
@@ -246,7 +375,7 @@ class MemoryStore:
 
     def _check_copies(self, ids: set[str]) -> None:
         _, issues = self._inventory()
-        if any(issue["file"][:32].lower() in ids for issue in issues):
+        if any(issue["memory_id"] in ids for issue in issues):
             raise VaultError(
                 "conflict", "Resolve possible sync copies in Obsidian before editing"
             )
