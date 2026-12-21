@@ -6,6 +6,7 @@ The container image is built from the `Dockerfile` in this repository (see [Run 
 
 ## Features
 
+- **Shared agent memory** keeps global preferences and project knowledge in `Agents/Memories/`. Ordinary note tools skip this folder.
 - **Navigation**: folder listings, a compact tree of the whole vault, search by name/alias, content or tag
 - **Link graph**: outgoing links and backlinks resolved the way Obsidian resolves them, graph neighborhoods, tag counts
 - **Safe editing**: every read returns the file's SHA-256; edits accept it as `expected_sha256` and fail with `conflict` instead of overwriting a change made by sync
@@ -37,9 +38,22 @@ Every tool returns a JSON object with `"ok": true` plus its payload, or `"ok": f
 | `create_directory(path)` | Folder and missing parents | additive, idempotent |
 | `move_path(source, destination, update_links=True)` | Move or rename a file or folder, repairing links | destructive, idempotent |
 | `delete_path(path)` | Move to `.trash/` | destructive, idempotent |
+| `install_memory` | Get setup instructions for Codex, Claude Code or a generic client | read-only |
+| `search_memories` | Search global and selected project memories | read-only |
+| `get_memory` | Read one memory and its current revision | read-only |
+| `add_memory` | Save a global or project memory | additive |
+| `update_memory` | Replace a memory at a known revision | destructive |
+| `remove_memory` | Clear content and retain a deletion marker | destructive |
+| `optimize_memories` | Find candidates, preview proposed changes or apply an approved preview | destructive on apply |
 | `sync_status()` | State of the `ob sync` supervisor | read-only |
 
 Read-only tools are also marked idempotent.
+
+### Shared agent memory
+
+Ask the connected agent to call `install_memory` with `client="codex"`, `"claude-code"` or `"generic"`. Review the proposed change to the client's instructions. The tool returns setup text and leaves local files untouched.
+
+[Memory tools and examples](docs/tools.md#shared-agent-memory) covers how two clients share a project, reconcile changes and review proposed merges. Every client with server access can use the memory tools. Project scope filters results and provides no access control.
 
 ### Editing protocol
 

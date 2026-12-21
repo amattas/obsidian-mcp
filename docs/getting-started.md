@@ -77,6 +77,12 @@ Point an HTTP-capable MCP client at the MCP URL. A typical configuration, with p
 
 Use HTTPS for anything beyond localhost: the key and its hash are part of the URL.
 
+## Set up shared agent memory
+
+After connecting, ask your agent to run `install_memory` for its client and show the proposed diff. Review the change before the agent applies it. Repeat on each client. In a new session, ask the agent to search for a remembered preference and check that the project key matches across clones.
+
+See [Shared agent memory](tools.md#shared-agent-memory) for the sync rules and an example.
+
 ## Local development (without Docker)
 
 Requirements: conda (Miniforge), Python 3.14, and Node.js 22 or later (only to run sync).

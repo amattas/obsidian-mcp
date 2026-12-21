@@ -8,11 +8,12 @@ Use this documentation to:
 
 - Run the server locally or in Docker, and link it to your Obsidian Sync vault
 - Configure environment variables, authentication and sync
-- See what each of the 17 tools does and how to edit safely
+- See what each of the 24 tools does and how to edit safely
 - Understand the security model and the known limits
 
 ## Features
 
+- **Shared agent memory** keeps global preferences and project knowledge in `Agents/Memories/`. Ordinary note tools skip this folder.
 - **Navigation**: folder listings, a compact tree of the whole vault, search by name or alias, content or tag.
 - **Link graph**: outgoing links and backlinks resolved the way Obsidian resolves them, graph neighborhoods, tag counts.
 - **Safe editing**: every read returns the file's SHA-256; edits accept it as `expected_sha256` and fail with `conflict` instead of overwriting a change made by sync.
@@ -30,7 +31,7 @@ Binary attachment upload and editing, Obsidian Publish, and editing `.obsidian` 
 
 - [Getting Started](getting-started.md): Docker, first-time login, local development
 - [Configuration](configuration.md): environment variables, authentication, sync, security notes
-- [MCP Tools](tools.md): the 17 tools, the edit protocol, error codes
+- [MCP Tools](tools.md): the 24 tools, the edit protocol, error codes
 - [API Reference](api.md): generated from the docstrings in `src/`
 
 Design decisions and findings about the `ob` CLI are recorded in `DECISIONS.md` in the repository root. Conventions for contributors are in `CLAUDE.md`.

@@ -36,6 +36,8 @@ from urllib.parse import quote, unquote
 
 import yaml
 
+from .vault import is_memory_path
+
 logger = logging.getLogger(__name__)
 
 LinkKind = Literal["wikilink", "markdown", "external"]
@@ -639,6 +641,8 @@ class LinkIndex:
         prefix = "".join(f"{p}/" for p in folder.parts)
         for entry in self._list(fd, prefix.rstrip("/")):
             name = entry.name
+            if is_memory_path((*folder.parts, name)):
+                continue
             rel = prefix + name
             try:
                 # d_type only: the O_NOFOLLOW open of the subfolder is the check.

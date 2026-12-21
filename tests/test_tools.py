@@ -45,6 +45,13 @@ def root(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
 
 # name: (readOnlyHint, destructiveHint, idempotentHint)
 EXPECTED_TOOLS = {
+    "add_memory": (False, False, False),
+    "search_memories": (True, None, True),
+    "get_memory": (True, None, True),
+    "update_memory": (False, True, True),
+    "remove_memory": (False, True, True),
+    "optimize_memories": (False, True, True),
+    "install_memory": (True, None, True),
     "list_directory": (True, None, True),
     "get_vault_tree": (True, None, True),
     "search_notes": (True, None, True),
@@ -68,6 +75,17 @@ EXPECTED_TOOLS = {
 def test_every_tool_is_registered_with_annotations():
     tools = {tool.name: tool for tool in asyncio.run(server.mcp.list_tools())}
     assert set(tools) == set(EXPECTED_TOOLS)
+    schema = tools["optimize_memories"].parameters
+    change = schema["properties"]["changes"]["anyOf"][0]["items"]
+    if "$ref" in change:
+        change = schema["$defs"][change["$ref"].split("/")[-1]]
+    assert set(change["required"]) == {"memory_id", "expected_sha256", "content"}
+    assert change["additionalProperties"] is False
+    assert {t["type"] for t in change["properties"]["content"]["anyOf"]} == {
+        "string",
+        "null",
+    }
+    assert "snapshot_sha256" in tools["search_memories"].description
     for name, (read_only, destructive, idempotent) in EXPECTED_TOOLS.items():
         notes = tools[name].annotations
         assert notes is not None, name
@@ -81,12 +99,79 @@ def test_every_tool_is_registered_with_annotations():
         assert "## Returns" in (tools[name].description or ""), name
 
 
+@pytest.mark.parametrize("update_links", [True, False])
+def test_cannot_move_memory_parent(root, update_links):
+    files = {"Agents/Memories/m.md": "private", "ref.md": "[[Agents/Memories/m]]"}
+    write(root, files)
+    result = server.move_path("Agents", "Exposed", update_links=update_links)
+    assert result["ok"] is False
+    assert (root / "Agents/Memories/m.md").read_text() == "private"
+    assert (root / "ref.md").read_text() == files["ref.md"]
+
+
+@pytest.mark.parametrize(
+    ("client", "target"),
+    [("claude-code", "CLAUDE.md"), ("codex", "AGENTS.md"), ("generic", "instructions")],
+)
+def test_install_memory_advertises_sync_policy_without_writes(root, client, target):
+    setup = server.install_memory(client)
+    assert setup["ok"] and target in setup["target"]
+    assert "search_memories" in server.mcp.instructions
+    assert server.mcp.instructions in setup["block"]
+    assert "snapshot_sha256" in setup["block"]
+    assert "stop sync" in setup["block"]
+    assert "approval" in setup["instructions"]
+    assert not list(root.iterdir())
+
+
+def test_memory_tools_round_trip(root):
+    project = "example.org/org/repo"
+    added = server.add_memory("old", "project", project)
+    assert added["ok"]
+    key, revision = added["memory_id"], added["sha256"]
+    assert server.get_memory(key, project) == added
+    assert server.search_memories("old")["memories"] == []
+    changed = server.update_memory(key, "new", revision, project)
+    assert changed["ok"]
+    assert server.remove_memory(key, revision, project)["error"]["code"] == "conflict"
+    changes = [
+        {"memory_id": key, "expected_sha256": changed["sha256"], "content": None}
+    ]
+    preview = server.optimize_memories(project, changes)
+    assert server.search_memories("new", project)["total"] == 1
+
+    async def apply_preview():
+        async with fastmcp.Client(server.mcp) as client:
+            params = {
+                "project": project,
+                "changes": changes,
+                "apply": True,
+                "preview_sha256": preview["preview_sha256"],
+            }
+            invalid = await client.call_tool(
+                "optimize_memories", {**params, "apply": "true"}, raise_on_error=False
+            )
+            assert invalid.is_error
+            result = await client.call_tool("optimize_memories", params)
+            assert result.structured_content["ok"]
+
+    asyncio.run(apply_preview())
+    assert server.search_memories(project=project, include_deleted=True)["memories"][0][
+        "deleted"
+    ]
+
+
 # --------------------------------------------------------------------------- envelope
 
 
 @pytest.mark.parametrize(
     ("call", "code"),
     [
+        pytest.param(
+            lambda: server.install_memory("other"),
+            "invalid_argument",
+            id="unknown-client",
+        ),
         pytest.param(lambda: server.read_note("missing.md"), "not_found", id="vault"),
         pytest.param(
             lambda: server.read_note(".obsidian/app.json"), "invalid_path", id="dot"
