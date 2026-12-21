@@ -155,10 +155,10 @@ class MemoryStore:
                 "Use global without a project, or project with a project key"
             )
         with self._vault.memory_write_lock():
-            if (
-                len(self._vault.list_directory(MEMORY_ROOT))
-                >= vault_module.MAX_LIST_ENTRIES
-            ):
+            # Creating the directory also creates Memories.md, which counts
+            # against the physical listing limit even though inventory skips it.
+            occupied = max(1, len(self._vault.list_directory(MEMORY_ROOT)))
+            if occupied >= vault_module.MAX_LIST_ENTRIES:
                 raise VaultError("too_large", "Memory directory at capacity")
             return self._save(uuid4().hex, key, _content(content), None)
 
@@ -176,7 +176,7 @@ class MemoryStore:
         issues = []
         for entry in self._vault.list_directory(MEMORY_ROOT):
             name = entry["name"]
-            if not name.lower().endswith(".md"):
+            if name == "Memories.md" or not name.lower().endswith(".md"):
                 continue
             if _ID.fullmatch(name[:-3]) and name.endswith(".md"):
                 ids.append(name[:-3])

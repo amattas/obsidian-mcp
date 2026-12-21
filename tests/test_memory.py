@@ -119,10 +119,28 @@ def test_sync_issues(store, tmp_path):
         store.remove(a["memory_id"], a["sha256"])
 
 
+@pytest.mark.parametrize(
+    "body",
+    ["", "%% Waypoint %%", "%% Begin Waypoint %%\n[[profile]]\n%% End Waypoint %%"],
+)
+def test_folder_note_is_not_a_memory_issue(store, tmp_path, body):
+    folder = tmp_path / "Agents/Memories"
+    folder.mkdir(parents=True)
+    (folder / "Memories.md").write_text(body)
+    (folder / "profile.md").write_text(body)
+    result = store.search(include_deleted=True)
+    assert result["memories"] == []
+    assert [issue["file"] for issue in result["issues"]] == ["profile.md"]
+
+
 def test_capacity_preserves_access(store, tmp_path, monkeypatch):
+    monkeypatch.setattr("src.services.vault.MAX_LIST_ENTRIES", 1)
+    with pytest.raises(VaultError, match="too_large"):
+        store.add("first", "global")
+    assert not (tmp_path / "Agents/Memories").exists()
     monkeypatch.setattr("src.services.vault.MAX_LIST_ENTRIES", 2)
     a = store.add("x", "global")
-    (tmp_path / "Agents/Memories/readme.txt").write_text("manual")
+    assert (tmp_path / "Agents/Memories/Memories.md").is_file()
     with pytest.raises(VaultError, match="too_large"):
         store.add("y", "global")
     assert store.search()["memories"] == [a]

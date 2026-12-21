@@ -480,7 +480,14 @@ def _rename_noreplace(src_fd: int, src: str, dst_fd: int, dst: str, rel: str) ->
 
 
 def _atomic_write(
-    dir_fd: int, name: str, data: bytes, mode: int | None, *, replace: bool, rel: str
+    dir_fd: int,
+    name: str,
+    data: bytes,
+    mode: int | None,
+    *,
+    replace: bool,
+    rel: str,
+    require_noreplace: bool = False,
 ) -> None:
     """Publish data at name in dir_fd via a fsynced dot-prefixed temp file."""
     tmp = f"{_TEMP_PREFIX}{secrets.token_hex(8)}{_TEMP_SUFFIX}"
@@ -501,6 +508,8 @@ def _atomic_write(
             os.replace(tmp, name, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
             tmp_exists = False
         elif not _link_noreplace(dir_fd, tmp, dir_fd, name, rel):
+            if require_noreplace:
+                raise OSError(errno.ENOTSUP, "atomic create unavailable")
             if _lstat_at(dir_fd, name) is not None:
                 raise VaultError("already_exists", f"already exists: {_show(rel)}")
             os.rename(tmp, name, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
@@ -578,6 +587,20 @@ def _entry(rel: str, name: str, info: os.stat_result) -> dict[str, Any]:
 
 def _join(*parts: str) -> str:
     return "/".join(p for p in parts if p)
+
+
+def waypoint_path(folder: str) -> str | None:
+    """Folder-note path for a visible vault directory, if addressable."""
+    if not folder:
+        return None
+    parts = folder.split("/")
+    if any(part.startswith(".") or part.casefold() == "_attachments" for part in parts):
+        return None
+    name = f"{parts[-1]}.md"
+    path = _join(folder, name)
+    if _segment_problem(name) or len(path.encode()) > MAX_PATH_BYTES:
+        return None
+    return path
 
 
 MEMORY_ROOT = "Agents/Memories"
@@ -695,6 +718,34 @@ class Vault:
         self.resolve(rel_path, allow_root=allow_root)
         return segments
 
+    def _seed_waypoint(self, fd: int, folder: str, reserved: str = "") -> None:
+        """Publish only if no explicit path or existing entry owns the name."""
+        path = waypoint_path(folder)
+        if path is None:
+            return
+        name = path.rsplit("/", 1)[1]
+        key = _lock_key((name,))
+        if _lock_key((reserved,)) == key:
+            return
+        with os.scandir(fd) as entries:
+            if any(_lock_key((entry.name,)) == key for entry in entries):
+                return
+        data = _encode("%% Waypoint %%\n", path, self._max_file_bytes)
+        try:
+            _atomic_write(
+                fd, name, data, None, replace=False, rel=path, require_noreplace=True
+            )
+        except VaultError as exc:
+            if exc.code != "already_exists":  # another writer supplied the note
+                raise
+
+    def _seed_child(self, parent: int, name: str, rel: str) -> None:
+        child = _open_dir_at(parent, name, rel)
+        try:
+            self._seed_waypoint(child, rel)
+        finally:
+            os.close(child)
+
     @contextmanager
     def _parent_dir(self, segments: tuple[str, ...], *, create: bool) -> Iterator[int]:
         """Yield an fd for the directory holding segments[-1], walked without
@@ -703,6 +754,7 @@ class Vault:
         try:
             for depth, name in enumerate(segments[:-1], start=1):
                 rel = _join(*segments[:depth])
+                created = False
                 try:
                     child = _open_dir_at(fd, name, rel)
                 except VaultError as exc:
@@ -714,9 +766,12 @@ class Vault:
                         pass
                     else:
                         _fsync_dir(fd)
+                        created = True
                     child = _open_dir_at(fd, name, rel)
                 os.close(fd)
                 fd = child
+                if created:
+                    self._seed_waypoint(fd, rel, segments[depth])
             yield fd
         finally:
             os.close(fd)
@@ -1043,8 +1098,10 @@ class Vault:
                     existing = _lstat_at(parent, name)
                 else:
                     _fsync_dir(parent)
+                    self._seed_child(parent, name, rel)
                     return {"path": rel, "created": True}
             if existing is not None and st.S_ISDIR(existing.st_mode):
+                self._seed_child(parent, name, rel)
                 return {"path": rel, "created": False}
             if existing is not None and st.S_ISLNK(existing.st_mode):
                 raise VaultError(
@@ -1089,8 +1146,18 @@ class Vault:
                 else:
                     _rename_noreplace(src_parent, src[-1], dst_parent, dst[-1], dst_rel)
                 _fsync_dir(dst_parent)
+                result = {"path": dst_rel, "previous_path": src_rel, "type": kind}
+                if kind == "directory":
+                    # The rename is committed. Report seed failure separately
+                    # so link repair runs and callers do not retry the move.
+                    try:
+                        self._seed_child(dst_parent, dst[-1], dst_rel)
+                    except VaultError as exc:
+                        result["waypoint_error"] = exc.code
+                    except OSError:
+                        result["waypoint_error"] = "internal_error"
             _fsync_dir(src_parent)
-        return {"path": dst_rel, "previous_path": src_rel, "type": kind}
+        return result
 
     def delete(self, path: str) -> dict[str, Any]:
         segments = self._prepare(path)

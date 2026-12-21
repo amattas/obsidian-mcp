@@ -205,6 +205,10 @@ _CONFLICT_SKIP_REASON = (
     "its links were not updated"
 )
 
+_WAYPOINT_NOTE = """New folders, including missing parents, get a same-name Markdown
+note containing `%% Waypoint %%`. Existing notes and explicit file content take
+precedence. The `_attachments` subtree is exempt."""
+
 _PATHS_NOTE = """Paths are vault-relative POSIX paths with no leading slash, e.g.
 `Projects/Plan.md`; `""` is the vault root where allowed. Names starting with `.`
 (`.obsidian`, `.trash`, ...) are not accessible. `Agents/Memories/` is reserved
@@ -523,7 +527,7 @@ def move_path(
             # The index plans against the on-disk spelling of the source, so a
             # source Vault resolves case- or normalisation-insensitively (APFS)
             # still gets its links repaired.
-            source_type = vault.stat(source)["type"]
+            vault.stat(source)
             _require_free_destination(vault, source, destination)
             index = get_link_index()
             # Move to, and plan against, one spelling: existing destination folders
@@ -531,14 +535,7 @@ def move_path(
             # resolves it, which would split plan keys from the moved path and
             # route links within one folder through "..".
             target = index.destination_on_disk(destination)
-            try:
-                plan, hashes = index.plan_link_updates_with_hashes(source, target)
-            except NoteNotFoundError:
-                # Only a folder with no files under it (nothing indexed) has no
-                # links to fix. A file the index cannot find would leave its links
-                # dangling: fail before moving anything.
-                if source_type != "directory":
-                    raise
+            plan, hashes = index.plan_link_updates_with_hashes(source, target)
         moved = vault.move(source, target)  # on failure nothing is rewritten
 
         updated: list[str] = []
@@ -1037,6 +1034,8 @@ _WRITE_RESULT = (
     name="create_note",
     description=f"""Create a new note (missing parent folders are created).
 
+{_WAYPOINT_NOTE}
+
 ## Parameters
 • path: New file path including the extension, e.g. `Inbox/Idea.md`
 • content: Full text of the note
@@ -1052,7 +1051,7 @@ _WRITE_RESULT = (
 
 ## Related Tools
 • `update_note` / `replace_lines` / `insert_lines` to change existing notes
-• `create_directory` for an empty folder
+• `create_directory` for a folder with its Waypoint note
 
 {_ERRORS_NOTE}""",
     title="Create Note",
@@ -1197,6 +1196,9 @@ def insert_lines_tool(
     name="create_directory",
     description=f"""Create a folder (and any missing parents).
 
+{_WAYPOINT_NOTE}
+For an existing folder, this also restores a missing folder note.
+
 ## Parameters
 • path: Folder path, e.g. `Projects/2026`
 
@@ -1229,6 +1231,9 @@ def create_directory_tool(path: str) -> dict[str, Any]:
     name="move_path",
     description=f"""Move or rename a note, file or folder, repairing links to it.
 
+{_WAYPOINT_NOTE}
+A moved folder also gets a note for its new name if missing.
+
 ## Parameters
 • source: Existing path (file or folder)
 • destination: The full new path, not a folder to move into: to move
@@ -1239,6 +1244,8 @@ def create_directory_tool(path: str) -> dict[str, Any]:
 
 ## Returns
 • path (new), previous_path, type: `"file"` | `"directory"`
+• waypoint_error: Optional error code if the move succeeded but seeding the
+  folder note failed. Retry with `create_directory` on the destination folder.
 • links_updated: Paths (after the move) of notes whose links were rewritten
 • links_skipped: `[{{path, reason}}]` notes that could not be rewritten, usually
   because Obsidian Sync changed them meanwhile; fix those links by hand

@@ -128,6 +128,12 @@ def test_memory_tools_round_trip(root):
     project = "example.org/org/repo"
     added = server.add_memory("old", "project", project)
     assert added["ok"]
+    assert (root / "Agents/Memories/Memories.md").read_text() == "%% Waypoint %%\n"
+    assert server.search_memories(project=project)["issues"] == []
+    assert "Memories" not in server.get_vault_tree()["tree"]
+    assert [entry["name"] for entry in server.list_directory("Agents")["entries"]] == [
+        "Agents.md"
+    ]
     key, revision = added["memory_id"], added["sha256"]
     assert server.get_memory(key, project) == added
     assert server.search_memories("old")["memories"] == []
@@ -301,6 +307,7 @@ def test_create_note_then_overwrite(root):
     created = server.create_note("Folder/new.md", "one\n")
     assert created["ok"] is True
     assert created["created"] is True
+    assert server.read_note("Folder/Folder.md")["content"] == "%% Waypoint %%\n"
     replaced = server.create_note("Folder/new.md", "two\n", overwrite=True)
     assert replaced["ok"] is True
     assert replaced["created"] is False
@@ -309,7 +316,13 @@ def test_create_note_then_overwrite(root):
 
 def test_create_directory_is_idempotent(root):
     assert server.create_directory("A/B")["created"] is True
+    assert [
+        hit["path"]
+        for hit in server.search_notes("Waypoint", scope="content")["results"]
+    ] == ["A/A.md", "A/B/B.md"]
+    assert server.create_note("A/B/B.md", "manual", overwrite=True)["ok"]
     again = server.create_directory("A/B")
+    assert server.read_note("A/B/B.md")["content"] == "manual"
     assert again == {"ok": True, "path": "A/B", "created": False}
 
 
@@ -357,6 +370,7 @@ def test_move_directory(root, update_links, updated, expected):
     )
     assert result["links_updated"] == updated
     assert result["links_skipped"] == []
+    assert (root / "Archive/Archive.md").read_text() == "%% Waypoint %%\n"
     assert not (root / "Projects").exists()
     for rel, text in expected.items():
         assert (root / rel).read_text() == text
@@ -466,10 +480,12 @@ def test_move_into_an_existing_folder_spelled_differently(root, on_disk, spelled
 
 def test_move_empty_directory(root):
     (root / "Empty").mkdir()
-    result = server.move_path("Empty", "Renamed")
+    write(root, {"reference.md": "[[Done]]", "other/Done.md": "target"})
+    result = server.move_path("Empty", "Done/Renamed")
     assert result["ok"] is True
-    assert result["links_updated"] == []
-    assert (root / "Renamed").is_dir()
+    assert result["links_updated"] == ["reference.md"]
+    assert server.read_note("reference.md")["content"] == "[[other/Done]]"
+    assert (root / "Done/Renamed/Renamed.md").is_file()
 
 
 # --------------------------------------------------------------------------- delete

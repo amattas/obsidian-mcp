@@ -24,6 +24,8 @@ Decisions 11 to 14 were recorded on 2026-12-09. They are final, and they port th
 16. **Shared agent memory** (2026-12-21). Reserve `Agents/Memories/` for Markdown records in the existing vault. Exclude the subtree from ordinary note operations and link indexing, including parent moves and deletions. Retain global and project scopes across checkouts. Obsidian is authoritative. Clients refresh local copies when possible and write durable changes through the memory tools. Revisions protect edits and content-free deletion markers prevent stale updates.
 17. **Client setup and optimization** (2026-12-21). Supply server instructions plus a portable install helper for generic MCP clients, Claude Code and Codex. The client owns local configuration and native memory. Preview consolidation, contradictions, duplicates and stale entries before applying approved changes. The calling agent handles semantic review without a separate model service.
 
+**Folder Waypoints.** Use the vault's inside-folder naming convention and `%% Waypoint %%` marker for new note and memory folders. Obsidian owns the generated link list. Preserve existing folder notes and keep the memory folder index out of record reconciliation.
+
 ## Live sync test (2026-12-09)
 
 Run against a real Obsidian Sync vault with the `obsidian-mcp:dev` image (arm64, read-only root, uid 1000, all capabilities dropped), after an interactive `ob login` and `ob sync-setup` on the volume; the server ran with `OBSIDIAN_SYNC_ENABLED=true` and no credentials in its environment. Confirms the `[live]` items below:
