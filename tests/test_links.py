@@ -292,6 +292,8 @@ def test_index_skips_hidden_symlinked_oversized_and_binary(tmp_path):
             "target.md": "",
             ".obsidian/workspace.md": "[[target]]",
             ".trash/old.md": "[[target]]",
+            "Agents/Memories/hidden.md": "[[target]] #private",
+            "Agents/Memories.md": "ordinary",
             ".sync.tmp.md": "[[target]]",
             "big.md": "[[target]]" + "x" * 100,
             "latin1.md": "[[target]] caf\xe9".encode("latin-1"),
@@ -301,6 +303,9 @@ def test_index_skips_hidden_symlinked_oversized_and_binary(tmp_path):
     (vault / "linkdir").symlink_to(tmp_path)
     index = LinkIndex(vault, max_file_size=50)
     assert index.backlinks("target.md") == []
+    assert index.resolve("hidden", "target.md") is None
+    assert index.search("private", "tag") == []
+    assert index.resolve("Memories", "target.md") == "Agents/Memories.md"
     assert index.resolve("big", "target.md") == "big.md"
     assert index.resolve("latin1", "target.md") == "latin1.md"
     assert index.resolve("link", "target.md") is None

@@ -66,6 +66,7 @@ Residual races (accepted; only this process and ``ob`` write to the vault):
 """
 
 import errno
+import fcntl
 import hashlib
 import logging
 import os
@@ -579,10 +580,21 @@ def _join(*parts: str) -> str:
     return "/".join(p for p in parts if p)
 
 
+MEMORY_ROOT = "Agents/Memories"
+_MEMORY_PARTS = tuple(MEMORY_ROOT.split("/"))
+
+
+def is_memory_path(parts: tuple[str, ...]) -> bool:
+    """Reserve the same subtree on case-sensitive and insensitive vaults."""
+    return len(parts) >= 2 and _lock_key(parts[:2]) == MEMORY_ROOT.casefold()
+
+
 class Vault:
     """Synchronous, thread-safe, confined access to one vault directory."""
 
-    def __init__(self, root: Path, max_file_bytes: int = 2_000_000) -> None:
+    def __init__(
+        self, root: Path, max_file_bytes: int = 2_000_000, *, memory_only: bool = False
+    ) -> None:
         if max_file_bytes < 1:
             raise ValueError("max_file_bytes must be positive")
         real = os.path.realpath(root)
@@ -593,6 +605,7 @@ class Vault:
         if not st.S_ISDIR(info.st_mode):
             raise VaultError("not_a_directory", "vault root is not a directory")
         self._root = Path(real)
+        self._memory_only = memory_only
         self._max_file_bytes = max_file_bytes
         self._locks = _PathLocks()
         self._trash_lock = threading.Lock()
@@ -600,6 +613,24 @@ class Vault:
     @property
     def root(self) -> Path:
         return self._root
+
+    @property
+    def max_file_bytes(self) -> int:
+        return self._max_file_bytes
+
+    @contextmanager
+    def memory_write_lock(self) -> Iterator[None]:
+        """Serialize cooperating writers on this vault across threads and processes.
+
+        Each acquisition needs its own open file description. Closing it releases
+        the advisory lock, including on exception. Sync does not take this lock.
+        """
+        fd = os.open(self._root, _DIR_FLAGS)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX)
+            yield
+        finally:
+            os.close(fd)
 
     # -- path checks -------------------------------------------------------- #
 
@@ -618,6 +649,10 @@ class Vault:
             )
         return real
 
+    def _check_scope(self, segments: tuple[str, ...]) -> None:
+        if is_memory_path(segments) != self._memory_only:
+            raise VaultError("invalid_path", "path outside this tool's scope")
+
     def _locate(self, segments: tuple[str, ...], rel_path: str) -> tuple[str, ...]:
         """Map validated segments to on-disk names (see `_match_at`).
 
@@ -625,6 +660,7 @@ class Vault:
         at any existing component. Components from the first missing one on keep
         the caller's spelling, so new files are created with the name as given.
         """
+        self._check_scope(segments)
         names = list(segments)
         fd = os.open(self._root, _DIR_FLAGS)
         try:
@@ -649,7 +685,9 @@ class Vault:
                 fd = child
         finally:
             os.close(fd)
-        return tuple(names)
+        located = tuple(names)
+        self._check_scope(located)
+        return located
 
     def _prepare(self, rel_path: str, *, allow_root: bool = False) -> tuple[str, ...]:
         """Validate rel_path; return its segments with on-disk names."""
@@ -771,6 +809,20 @@ class Vault:
         depth = min(depth, MAX_LIST_DEPTH)
         rel = _join(*segments)
         logger.debug("vault list %s depth=%d", rel, depth)
+        try:
+            return self._list_directory(segments, rel, depth)
+        except VaultError as exc:
+            if (
+                self._memory_only
+                and segments == _MEMORY_PARTS
+                and exc.code == "not_found"
+            ):
+                return []
+            raise
+
+    def _list_directory(
+        self, segments: tuple[str, ...], rel: str, depth: int
+    ) -> list[dict[str, Any]]:
         if not segments:
             fd = os.open(self._root, _DIR_FLAGS)
         else:
@@ -796,6 +848,9 @@ class Vault:
             name = dir_entry.name
             if _segment_problem(name) is not None:
                 continue  # dot entries and names the vault cannot address
+            rel = _join(prefix, name)
+            if not self._memory_only and is_memory_path(tuple(rel.split("/"))):
+                continue
             try:
                 info = dir_entry.stat(follow_symlinks=False)
             except FileNotFoundError:
@@ -809,7 +864,6 @@ class Vault:
                     "too_large",
                     f"listing exceeds {MAX_LIST_ENTRIES} entries; use a smaller depth",
                 )
-            rel = _join(prefix, name)
             item = _entry(rel, name, info)
             if kind == "directory" and depth > 1:
                 try:
@@ -998,9 +1052,17 @@ class Vault:
                 )
             raise VaultError("already_exists", f"a file already exists: {_show(rel)}")
 
+    @staticmethod
+    def _check_relocation(parts: tuple[str, ...]) -> None:
+        # A rename of Agents would expose all memories at the destination.
+        if _lock_key(parts) in (_MEMORY_PARTS[0].casefold(), MEMORY_ROOT.casefold()):
+            raise VaultError("invalid_path", "cannot relocate a reserved directory")
+
     def move(self, source: str, destination: str) -> dict[str, Any]:
         src = self._prepare(source)
         dst = self._prepare(destination)
+        self._check_relocation(src)
+        self._check_relocation(dst)
         src_rel, dst_rel = _join(*src), _join(*dst)
         src_key, dst_key = _lock_key(src), _lock_key(dst)
         if src == dst:
@@ -1032,6 +1094,7 @@ class Vault:
 
     def delete(self, path: str) -> dict[str, Any]:
         segments = self._prepare(path)
+        self._check_relocation(segments)
         rel = _join(*segments)
         name = segments[-1]
         logger.debug("vault delete %s", rel)

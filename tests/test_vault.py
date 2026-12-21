@@ -1,12 +1,15 @@
 """Tests for the confined, atomic vault filesystem layer."""
 
 import errno
+import fcntl
 import hashlib
+import multiprocessing
 import os
 import stat
 import threading
 import time
 from collections.abc import Callable, Iterator
+from concurrent.futures import ProcessPoolExecutor
 from contextlib import contextmanager
 from pathlib import Path
 
@@ -87,6 +90,8 @@ BAD_PATHS = [
     "a/",
     ".obsidian/app.json",
     ".trash/x",
+    "Agents/Memories",
+    "aGENTS/mEMORIES/private.md",
     ".hidden.md",
     "a\\b",
     "a\x00b",
@@ -121,6 +126,57 @@ def test_lexically_invalid_paths_rejected_everywhere(
     with raises_code("invalid_path"):
         PATH_OPS[op](vault, bad)
     assert snapshot(tmp_path) == before
+
+
+@pytest.mark.parametrize("op", ["move_source", "move_destination", "delete"])
+def test_memory_parent_cannot_be_relocated(vault: Vault, root: Path, op: str) -> None:
+    (root / "Agents/Memories").mkdir(parents=True)
+    before = snapshot(root)
+    with raises_code("invalid_path"):
+        PATH_OPS[op](vault, "Agents")
+    assert snapshot(root) == before
+
+
+def test_memory_view_is_disjoint_from_notes(root: Path, vault: Vault) -> None:
+    memory = Vault(root, memory_only=True)
+    folder = "Agents/Memories"
+    path = f"{folder}/item.md"
+    assert memory.list_directory(folder) == []
+    assert not (root / "Agents").exists()
+    memory.create_file(path, "old")
+    memory.write_file(path, "new", expected_sha256=memory.read_text(path).sha256)
+    assert (root / path).read_text() == "new"
+    assert memory.list_directory(folder)[0]["path"] == path
+    with raises_code("invalid_path"):
+        memory.list_directory()
+    with raises_code("invalid_path"):
+        memory.read_text("note.md")
+    with raises_code("invalid_path"):
+        memory.move(path, "other.md")
+    vault.create_file("Agents/Memories.md", "ordinary")
+    agents = vault.list_directory("", depth=3)[0]
+    assert [item["name"] for item in agents["children"]] == ["Memories.md"]
+
+
+def _can_lock_vault(root: Path) -> bool:
+    fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        return True
+    except BlockingIOError:
+        return False
+    finally:
+        os.close(fd)
+
+
+def test_memory_write_lock_serializes_stdio_processes(root: Path) -> None:
+    memory = Vault(root, memory_only=True)
+    with ProcessPoolExecutor(
+        1, mp_context=multiprocessing.get_context("spawn")
+    ) as client:
+        with memory.memory_write_lock():
+            assert not client.submit(_can_lock_vault, root).result(timeout=10)
+        assert client.submit(_can_lock_vault, root).result(timeout=10)
 
 
 def _link_file_outside(root: Path, outside: Path) -> None:
@@ -441,10 +497,12 @@ def test_content_and_type_errors_leave_vault_unchanged(
     ops = {
         "read": lambda: vault.read_text("f.md"),
         "write": lambda: vault.write_file("f.md", "new"),
-        "write_big": lambda: vault.write_file("f.md", "y" * 101),
+        "write_big": lambda: vault.write_file("f.md", "y" * (vault.max_file_bytes + 1)),
         "append": lambda: vault.insert_lines("f.md", 2, "z"),
         "create": lambda: vault.create_file("f.md", "new", overwrite=True),
-        "create_big": lambda: vault.create_file("f.md", "y" * 101),
+        "create_big": lambda: vault.create_file(
+            "f.md", "y" * (vault.max_file_bytes + 1)
+        ),
         "create_surrogate": lambda: vault.create_file("f.md", "bad \udcff"),
         "create_no_overwrite": lambda: vault.create_file("f.md", "new"),
         "create_under_file": lambda: vault.create_file("f/g.md", "new"),
