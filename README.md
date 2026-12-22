@@ -6,7 +6,7 @@ The container image is built from the `Dockerfile` in this repository (see [Run 
 
 ## Features
 
-- **Shared agent memory** keeps global preferences and project knowledge in `Agents/Memories/`. Ordinary note tools skip this folder.
+- **Shared agent memory** keeps global preferences and project knowledge as readable notes in `Agents/Memories/` (any subfolder; notes you write there yourself are memories too and get a `memory_id` property the first time an agent scans them; titles are unique, and `tags` and `categories` are searchable). Ordinary note tools skip this folder.
 - **Navigation**: folder listings, a compact tree of the whole vault, search by name/alias, content or tag
 - **Link graph**: outgoing links and backlinks resolved the way Obsidian resolves them, graph neighborhoods, tag counts
 - **Safe editing**: every read returns the file's SHA-256; edits accept it as `expected_sha256` and fail with `conflict` instead of overwriting a change made by sync
@@ -39,13 +39,13 @@ Every tool returns a JSON object with `"ok": true` plus its payload, or `"ok": f
 | `move_path(source, destination, update_links=True)` | Move or rename a file or folder, repairing links | destructive, idempotent |
 | `delete_path(path)` | Move to `.trash/` | destructive, idempotent |
 | `install_memory` | Get setup instructions for Codex, Claude Code or a generic client | read-only |
-| `search_memories` | Search global and selected project memories | read-only |
-| `get_memory` | Read one memory and its current revision | read-only |
+| `list_memories` | List memory metadata (titles, tags, categories, revisions) without content | may add IDs |
+| `search_memories` | Search global and selected project memories | may add IDs |
+| `get_memory` | Read one memory and its current revision | may add IDs |
 | `add_memory` | Save a global or project memory | additive |
 | `update_memory` | Replace a memory at a known revision | destructive |
 | `remove_memory` | Clear content and retain a deletion marker | destructive |
 | `optimize_memories` | Find candidates, preview proposed changes or apply an approved preview | destructive on apply |
-| `import_memory_file` | Preview a non-record file in the memory folder, then adopt it as a memory | destructive on import |
 | `sync_status()` | State of the `ob sync` supervisor | read-only |
 
 Read-only tools are also marked idempotent.
