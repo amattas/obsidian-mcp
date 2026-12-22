@@ -290,18 +290,56 @@ def test_addressing_names_exactly_one_note(store, folder, memory_id, path, error
             )
 
 
-@pytest.mark.parametrize("race", ["moved_away", "seen_twice"])
-def test_unlocked_misreads_are_confirmed_under_the_lock(store, folder, race):
-    """An unlocked scan can catch a rename half done (Vault.move links, then
-    unlinks); negative answers and duplicate_id are only given after a locked
-    rescan."""
-    a = store.add("alpha", "global", title="Alpha")
-    path = folder / "Alpha.md"
+@pytest.mark.parametrize(
+    "race",
+    [
+        "moved_away",
+        "seen_twice",
+        "vanished_on_read",
+        "folder_vanished",
+        "listing_raced",
+    ],
+)
+def test_unlocked_misreads_are_confirmed_under_the_lock(
+    store, folder, monkeypatch, race
+):
+    """An unlocked scan can catch a rename half done (listed under the old name,
+    gone when read; or, without an atomic rename, under both names or neither):
+    negative answers, absences and duplicate_id come only from a locked rescan."""
+    sub = "Area" if race == "folder_vanished" else None
+    a = store.add("alpha", "global", title="Alpha", folder=sub)
+    rel = f"{sub}/Alpha.md" if sub else "Alpha.md"
+    path = folder / rel
     real = store._inventory
 
     def racing(*, stamp=True):
         if stamp:  # the locked view is settled
             return real()
+        if race == "listing_raced":  # readdir missed it under both names
+            listing = store._vault.list_directory_raced
+
+            def raced(where):
+                entries, _ = listing(where)
+                return [e for e in entries if e["name"] != "Alpha.md"], True
+
+            with monkeypatch.context() as m:
+                m.setattr(store._vault, "list_directory_raced", raced)
+                return real(stamp=False)
+        if race in ("vanished_on_read", "folder_vanished"):
+            method = (
+                "read_text" if race == "vanished_on_read" else "list_directory_raced"
+            )
+            original = getattr(store._vault, method)
+            gone = f"/{rel}" if race == "vanished_on_read" else f"/{sub}"
+
+            def renamed_meanwhile(where, *args, **kwargs):
+                if where.endswith(gone):
+                    raise VaultError("not_found", "renamed since listed")
+                return original(where, *args, **kwargs)
+
+            with monkeypatch.context() as m:
+                m.setattr(store._vault, method, renamed_meanwhile)
+                return real(stamp=False)
         saved = path.read_bytes()
         if race == "moved_away":
             path.unlink()
@@ -317,11 +355,12 @@ def test_unlocked_misreads_are_confirmed_under_the_lock(store, folder, race):
 
     store._inventory = racing
     assert store.get(a["memory_id"]) == a
-    assert store.get(path="Alpha.md") == a
-    if race == "seen_twice":
+    assert store.get(path=rel) == a
+    if race != "moved_away":
         for result in (store.search(), store.index(), store.optimize()):
             assert result["issues"] == [], result
         assert store.search()["memories"] == [a]
+        assert [r["memory_id"] for r in store.index()["memories"]] == [a["memory_id"]]
 
 
 def test_nfc_path_selects_the_nfd_note(store, folder):

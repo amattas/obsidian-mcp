@@ -51,11 +51,16 @@ Residual races (accepted; only this process and ``ob`` write to the vault):
       and our rename of the same file is overwritten (lost update against a remote
       edit). The window is the duration of one read-modify-write; callers that
       care pass ``expected_sha256``, which narrows but cannot close it.
-    * Non-overwriting moves of directories (and of files on filesystems without
-      hard links) are check-then-rename. ``rename(2)`` refuses non-empty target
-      directories, so the worst case is replacing an empty directory created by
-      ``ob`` in that instant. File moves and creates use ``link(2)``, which
-      refuses an existing target atomically.
+    * Moves and deletes into the trash use the kernel's atomic no-replace rename
+      (``renameat2(RENAME_NOREPLACE)`` on Linux, ``renameatx_np(RENAME_EXCL)`` on
+      macOS), so a renamed note is never absent under both names and an existing
+      target is never replaced. Where that call is unsupported, file moves fall
+      back to ``link(2)`` then ``unlink(2)`` (no-replace, but briefly both names
+      exist) and directories, or files on filesystems without hard links, to
+      check-then-rename. ``rename(2)`` refuses non-empty target directories, so
+      the worst case there is replacing an empty directory created by ``ob`` in
+      that instant. Creates publish with ``link(2)``, which refuses an existing
+      target atomically.
     * Hard links are not detected: a vault file hard-linked to an inode outside
       the vault would be readable and writable (writes replace the vault name, not
       the outside inode). Creating such a link needs shell access to the vault;
@@ -65,6 +70,7 @@ Residual races (accepted; only this process and ``ob`` write to the vault):
       still never follows a symlink.
 """
 
+import ctypes
 import errno
 import fcntl
 import hashlib
@@ -72,9 +78,10 @@ import logging
 import os
 import secrets
 import stat as st
+import sys
 import threading
 import unicodedata
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -115,6 +122,12 @@ _SYMLINK_ERRNOS = frozenset({errno.ELOOP, errno.EMLINK})
 # link(2) unsupported by the filesystem: fall back to check-then-rename.
 _NO_LINK_ERRNOS = frozenset(
     {errno.EPERM, errno.ENOTSUP, errno.EOPNOTSUPP, errno.ENOSYS}
+)
+# Atomic no-replace rename unsupported (kernel, libc or filesystem), or denied
+# by a seccomp profile that answers unknown syscalls with EPERM: fall back. The
+# fallback never replaces a target, and a genuine permission error recurs there.
+_NO_RENAME_NOREPLACE_ERRNOS = frozenset(
+    {errno.ENOSYS, errno.EINVAL, errno.ENOTSUP, errno.EOPNOTSUPP, errno.EPERM}
 )
 _NO_DIR_FSYNC_ERRNOS = frozenset({errno.EINVAL, errno.ENOTSUP, errno.EOPNOTSUPP})
 _BOM = "\N{ZERO WIDTH NO-BREAK SPACE}"  # U+FEFF byte-order mark
@@ -445,6 +458,51 @@ def _fsync_dir(dir_fd: int) -> None:
         logger.debug("directory fsync unsupported here (errno %s)", exc.errno)
 
 
+def _load_rename_noreplace() -> Callable[[int, str, int, str], None] | None:
+    """The platform's atomic, fd-relative, no-replace rename, or None.
+
+    Python's os module has no such call, so it is taken from the C library that
+    is already loaded (``CDLL(None)``: no library is searched for or loaded from
+    a path). Linux (glibc 2.28+, musl 1.2.2+) has ``renameat2`` with
+    ``RENAME_NOREPLACE`` (1); macOS has ``renameatx_np`` with ``RENAME_EXCL``
+    (0x4). Both take the directory fds Vault already opened with O_NOFOLLOW and
+    single path components, so confinement is unchanged, and both fail with
+    EEXIST when the target exists. The wrapper raises OSError from ctypes'
+    saved errno; a missing symbol or other platform yields None, and callers
+    treat ENOSYS/EINVAL/ENOTSUP from older kernels or filesystems, and EPERM
+    from a seccomp profile that denies the syscall, the same way.
+    """
+    if sys.platform.startswith("linux"):
+        symbol, flag = "renameat2", 1
+    elif sys.platform == "darwin":
+        symbol, flag = "renameatx_np", 0x4
+    else:
+        return None
+    try:
+        libc = ctypes.CDLL(None, use_errno=True)
+        function = getattr(libc, symbol)
+    except OSError, AttributeError:
+        return None
+    function.argtypes = [
+        ctypes.c_int,
+        ctypes.c_char_p,
+        ctypes.c_int,
+        ctypes.c_char_p,
+        ctypes.c_uint,
+    ]
+    function.restype = ctypes.c_int
+
+    def rename(src_fd: int, src: str, dst_fd: int, dst: str) -> None:
+        if function(src_fd, os.fsencode(src), dst_fd, os.fsencode(dst), flag):
+            code = ctypes.get_errno()
+            raise OSError(code, os.strerror(code), src, None, dst)
+
+    return rename
+
+
+_rename_noreplace_syscall = _load_rename_noreplace()
+
+
 def _link_noreplace(src_fd: int, src: str, dst_fd: int, dst: str, rel: str) -> bool:
     """Atomically give src the additional name dst, failing if dst exists.
 
@@ -463,6 +521,20 @@ def _link_noreplace(src_fd: int, src: str, dst_fd: int, dst: str, rel: str) -> b
 
 def _rename_noreplace(src_fd: int, src: str, dst_fd: int, dst: str, rel: str) -> None:
     """Rename src to dst without replacing an existing dst (see module docstring)."""
+    atomic = _rename_noreplace_syscall
+    if atomic is not None:
+        try:
+            atomic(src_fd, src, dst_fd, dst)
+        except FileExistsError:
+            raise VaultError(
+                "already_exists", f"already exists: {_show(rel)}"
+            ) from None
+        except OSError as exc:
+            if exc.errno not in _NO_RENAME_NOREPLACE_ERRNOS:
+                raise
+            logger.debug("atomic no-replace rename unsupported (errno %s)", exc.errno)
+        else:
+            return
     source = os.stat(src, dir_fd=src_fd, follow_symlinks=False)
     if st.S_ISREG(source.st_mode) and _link_noreplace(src_fd, src, dst_fd, dst, rel):
         os.unlink(src, dir_fd=src_fd)
@@ -808,10 +880,25 @@ class Vault:
         if isinstance(depth, bool) or not isinstance(depth, int) or depth < 1:
             raise VaultError("invalid_range", "depth must be an integer >= 1")
         depth = min(depth, MAX_LIST_DEPTH)
+        return self._listing(segments, depth, None)
+
+    def list_directory_raced(self, path: str) -> tuple[list[dict[str, Any]], bool]:
+        """One level of ``list_directory``, plus whether the folder changed while
+        it was read: its ``st_mtime_ns`` or ``st_ctime_ns``, taken by ``fstat`` on
+        the listed fd before and after, differ. ``readdir`` is not atomic against
+        a concurrent rename, so a raced listing may lack an entry under both its
+        old and new names. Internal to the memory store; not a tool."""
+        raced = [False]
+        entries = self._listing(self._prepare(path, allow_root=True), 1, raced)
+        return entries, raced[0]
+
+    def _listing(
+        self, segments: tuple[str, ...], depth: int, raced: list[bool] | None
+    ) -> list[dict[str, Any]]:
         rel = _join(*segments)
         logger.debug("vault list %s depth=%d", rel, depth)
         try:
-            return self._list_directory(segments, rel, depth)
+            return self._list_directory(segments, rel, depth, raced)
         except VaultError as exc:
             if (
                 self._memory_only
@@ -822,7 +909,11 @@ class Vault:
             raise
 
     def _list_directory(
-        self, segments: tuple[str, ...], rel: str, depth: int
+        self,
+        segments: tuple[str, ...],
+        rel: str,
+        depth: int,
+        raced: list[bool] | None = None,
     ) -> list[dict[str, Any]]:
         if not segments:
             fd = os.open(self._root, _DIR_FLAGS)
@@ -835,7 +926,15 @@ class Vault:
                     )
                 fd = _open_dir_at(parent, segments[-1], rel)
         try:
-            return self._list_fd(fd, rel, depth, [MAX_LIST_ENTRIES])
+            before = os.fstat(fd)
+            entries = self._list_fd(fd, rel, depth, [MAX_LIST_ENTRIES])
+            if raced is not None:
+                after = os.fstat(fd)
+                raced[0] = (before.st_mtime_ns, before.st_ctime_ns) != (
+                    after.st_mtime_ns,
+                    after.st_ctime_ns,
+                )
+            return entries
         finally:
             os.close(fd)
 

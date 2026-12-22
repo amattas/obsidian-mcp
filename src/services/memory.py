@@ -651,6 +651,7 @@ class _Inventory:
     issues: list[Record] = field(default_factory=list)
     entries: int = 0
     unstamped: int = 0  # notes a read-only scan left without memory_id
+    vanished: int = 0  # notes listed by the walk but gone when read
 
     def listed(self) -> list[_Note]:
         """Notes the scanning tools return: every one no blocking issue names."""
@@ -733,19 +734,26 @@ class MemoryStore:
 
     # -- reading ------------------------------------------------------------ #
 
-    def _walk(self) -> tuple[list[str], int]:
+    def _walk(self) -> tuple[list[str], int, int]:
         """Every .md vault path under the root, listed one folder at a time so
-        depth is unbounded while the total stays within MAX_LIST_ENTRIES."""
+        depth is unbounded while the total stays within MAX_LIST_ENTRIES, the
+        entry count, and how many folders were gone when opened or changed
+        while read (a rename then may be listed under neither name)."""
         files: list[str] = []
-        count = 0
+        count = vanished = 0
         pending = [MEMORY_ROOT]
         while pending:
+            folder = pending.pop()
             try:
-                entries = self._vault.list_directory(pending.pop())
+                entries, raced = self._vault.list_directory_raced(folder)
             except VaultError as exc:
-                if exc.code == "not_found":  # removed since its parent was listed
-                    continue
-                raise
+                if exc.code != "not_found":
+                    raise
+                # A missing root just means no memories yet; any other folder
+                # was renamed or removed since its parent was listed.
+                vanished += folder != MEMORY_ROOT
+                continue
+            vanished += raced
             count += len(entries)
             if count > vault_module.MAX_LIST_ENTRIES:
                 raise VaultError(
@@ -757,20 +765,22 @@ class MemoryStore:
                     pending.append(entry["path"])
                 elif entry["name"].lower().endswith(".md"):
                     files.append(entry["path"])
-        return sorted(files), count
+        return sorted(files), count, vanished
 
     def _scan(self) -> _Inventory:
         """An inventory for the scanning tools, read without a lock so readers
         never starve writers: every write is a rename, so each file is read
-        whole, and a note moved or removed mid-scan is skipped (snapshot_sha256
-        and the restart rule cover consistency across files). It takes the
-        write lock (not reentrant; writers call _inventory directly under it)
-        and scans again only to stamp notes that lack a memory_id, or to
-        confirm a duplicate_id: Vault.move links before it unlinks, so an
-        unlocked scan can see a renamed note twice."""
+        whole. It takes the write lock (not reentrant; writers call _inventory
+        directly under it) and scans again only to stamp notes that lack a
+        memory_id, or to confirm what a rename racing the scan can fake: a note
+        or folder listed but gone when read (the walk lists before it reads),
+        or a duplicate_id (seen under both names when Vault.move has to fall
+        back to link then unlink)."""
         inv = self._inventory(stamp=False)
-        if not inv.unstamped and not any(
-            i["reason"] == "duplicate_id" for i in inv.issues
+        if (
+            not inv.unstamped
+            and not inv.vanished
+            and not any(i["reason"] == "duplicate_id" for i in inv.issues)
         ):
             return inv
         return self._locked_inventory()
@@ -787,7 +797,7 @@ class MemoryStore:
         duplicate_id; an issue naming a memory_id blocks that ID (not listed,
         not addressable by ID) unless it is a duplicate_title."""
         inv = _Inventory()
-        files, inv.entries = self._walk()
+        files, inv.entries, inv.vanished = self._walk()
         groups: dict[str, list[_Note]] = defaultdict(list)
         stamped = pending = 0
         for path in files:
@@ -795,7 +805,9 @@ class MemoryStore:
             try:
                 found = self._vault.read_text(path)
             except VaultError as exc:
-                if exc.code != "not_found":
+                if exc.code == "not_found":  # renamed or removed since listed
+                    inv.vanished += 1
+                else:
                     inv.issues.append(_issue(rel, exc.code, None))
                 continue
             if _is_folder_note(rel, found.text):
