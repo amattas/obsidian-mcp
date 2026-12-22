@@ -13,7 +13,7 @@ Use this documentation to:
 
 ## Features
 
-- **Shared agent memory** keeps global preferences and project knowledge as readable notes in `Agents/Memories/` (any subfolder; notes you write there yourself are listed too, and agents adopt them before relying on them). Ordinary note tools skip this folder.
+- **Shared agent memory** keeps global preferences and project knowledge as readable notes in `Agents/Memories/` (any subfolder; notes you write there yourself are memories too and get a `memory_id` property the first time an agent scans them; titles are unique, and `tags` and `categories` are searchable). Ordinary note tools skip this folder.
 - **Navigation**: folder listings, a compact tree of the whole vault, search by name or alias, content or tag.
 - **Link graph**: outgoing links and backlinks resolved the way Obsidian resolves them, graph neighborhoods, tag counts.
 - **Safe editing**: every read returns the file's SHA-256; edits accept it as `expected_sha256` and fail with `conflict` instead of overwriting a change made by sync.

@@ -622,8 +622,9 @@ class Vault:
     def memory_write_lock(self) -> Iterator[None]:
         """Serialize cooperating writers on this vault across threads and processes.
 
-        Each acquisition needs its own open file description. Closing it releases
-        the advisory lock, including on exception. Sync does not take this lock.
+        Each acquisition needs its own open file description, so the lock is not
+        reentrant: a holder that takes it again deadlocks. Closing it releases the
+        advisory lock, including on exception. Readers and sync do not take it.
         """
         fd = os.open(self._root, _DIR_FLAGS)
         try:
