@@ -17,6 +17,7 @@ nav = [
   { "Getting Started" = "getting-started.md" },
   { "Configuration" = "configuration.md" },
   { "MCP Tools" = "tools.md" },
+  { "Hermes Provider" = "hermes.md" },
   { "API Reference" = "api.md" },
 ]
 

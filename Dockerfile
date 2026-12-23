@@ -69,8 +69,7 @@ USER mcp
 ENV PATH="/opt/ob/node_modules/.bin:${PATH}"
 ENV PYTHONUNBUFFERED=1
 ENV PYTHONDONTWRITEBYTECODE=1
-# All interfaces, so the server requires MCP_API_KEY: without a key it refuses any
-# non-loopback bind and exits 1 (DECISIONS.md 13).
+# All interfaces require MCP_API_KEY or MCP_MEMORY_TOKEN.
 ENV HOST=0.0.0.0
 ENV PORT=8080
 ENV HOME=/data/home

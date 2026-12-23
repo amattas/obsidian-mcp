@@ -6,6 +6,10 @@ Generated from the docstrings in `src/` by mkdocstrings at build time.
 
 ::: src.services.memory
 
+::: src.services.recall
+
+::: src.memory_endpoint
+
 ::: src.services.links
 
 ::: src.services.sync

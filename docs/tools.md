@@ -1,6 +1,6 @@
 # MCP Tools
 
-The server exposes 24 tools. Every tool returns a JSON object with `"ok": true` plus its payload, or `"ok": false` with `"error": {"code", "message", ...}`; a tool body never raises.
+The full vault server exposes 26 tools. The [memory endpoint](hermes.md) has a smaller, role-specific registry. Every tool returns a JSON object with `"ok": true` plus its payload, or `"ok": false` with `"error": {"code", "message", ...}`; a tool body never raises.
 
 Arguments that do not match a tool's input schema (for example `scope="bogus"` or `start_line="x"`) are rejected by FastMCP's validation before the tool runs. They come back as an MCP error result (`isError: true`) instead of this envelope.
 
@@ -45,8 +45,9 @@ Links are resolved the way Obsidian resolves them. Path lookup in the link index
 
 | Tool | Purpose | Effect |
 | --- | --- | --- |
-| `install_memory` | Get setup instructions for Codex, Claude Code or a generic client | read-only |
+| `install_memory` | Get setup instructions for Hermes, Codex, Claude Code or a generic client | read-only |
 | `list_memories` | List memory metadata (titles, tags, categories, revisions) without content | may add IDs |
+| `recall_memories` | Rank live excerpts by terms, tags and title without stamping IDs | read-only |
 | `search_memories` | Search global and selected project memories | may add IDs |
 | `get_memory` | Read one memory and its current revision | may add IDs |
 | `add_memory` | Save a global or project memory | additive |
@@ -55,6 +56,10 @@ Links are resolved the way Obsidian resolves them. Path lookup in the link index
 | `optimize_memories` | Find candidates, preview proposed changes or apply an approved preview | destructive on apply |
 
 ### Connect two agents
+
+`recall_memories(query, project=None, limit=4, max_chars=3600)` is a non-mutating lookup. It ranks visible live notes by distinct terms, prefixes, adjacent words, title, tags and categories. It returns ranked `memories` with IDs, SHA-256 revisions, scopes, titles, excerpts and truncation flags, along with the total match count and scoped issue counts. Queries are 1–1024 characters, with up to 24 distinct terms. Limits are 1–20 records and 128–16000 characters of title and excerpt text combined. The inventory cap is 32 MiB across the memory root. Missing IDs appear in `pending_id` counts until a trusted full-server scan assigns them.
+
+For Hermes, use `install_memory(client="hermes")` on the full server to get the native plugin setup instructions. The following steps cover clients that keep their own synchronized copies.
 
 1. Call `install_memory(client="claude-code")` in Claude Code and `install_memory(client="codex")` in Codex. Other clients can use `client="generic"`. The helper returns instructions for the agent to merge into the effective instruction file after you approve the diff. Keep one managed block and preserve unrelated instructions.
 2. In one client, call `list_memories(project="github.com/team/service")` to see what exists, then `add_memory(scope="project", project="github.com/team/service", title="Integration tests", content="Run the integration suite with make integration.", tags=["testing"])`. Use `scope="global"` without a project for personal preferences that apply everywhere. The memory becomes the note `Agents/Memories/Integration tests.md`; pass `folder="areas"` to file it under a subfolder. If another note already has that title in any folder (ignoring case), the call fails with `already_exists`. With `addressable: true` it also returns that memory's `memory_id`, `path` and `sha256`: update it instead. With `addressable: false` (a note in another project, or one that is not a usable memory) nothing else is returned: choose a different title.
@@ -120,7 +125,7 @@ The server reserves `Agents/Memories/` for memory records. The [Waypoint](https:
 
 A memory can contain up to 16,000 characters. The serialized Markdown file must also fit the configured vault byte limit. The folder tree holds up to 10,000 entries (notes, folders and deletion markers together). Keep unrelated working files elsewhere. Memory writers sharing the same local vault serialize changes with an advisory lock.
 
-Project keys select context. Anyone with access to this MCP server can request another project's memories. Use separate vaults for separate trust boundaries. A revision check on one server cannot serialize edits on independent replicas. Review sync conflicts before proceeding.
+Project keys select context on the full-vault endpoint. That credential can request every project. The separate memory credential enforces its configured scope on the server. Use separate vaults for separate trust boundaries. A revision check on one server cannot serialize edits on independent replicas. Review sync conflicts before proceeding.
 
 ## Sync
 

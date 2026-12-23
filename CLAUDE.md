@@ -14,11 +14,15 @@ Recorded decisions are in [DECISIONS.md](DECISIONS.md) (treat as final; includes
 src/
 ├── server.py           # FastMCP instance, service accessors, all MCP tools (stdio entry)
 ├── server_remote.py    # FastAPI HTTP entry: path auth, tarpit, health, sync lifespan
+├── memory_endpoint.py # Independent tool registry for one restricted bearer credential
 ├── _version.py
 └── services/
     ├── vault.py        # Confined, atomic, fd-relative filesystem access (VaultError codes)
     ├── links.py        # Parser, Obsidian link resolution, graph queries, move planning
+    ├── memory.py       # Revision-checked Obsidian records and scoped inventories
+    ├── recall.py       # Read-only ranking and excerpt selection
     └── sync.py         # ob login/setup bootstrap and `ob sync --continuous` supervisor
+integrations/hermes/    # Standalone provider, see docs/hermes.md
 tests/                  # test_<module>.py per module; test_tools.py covers the tool layer
 tests/docs/             # contract tests for the docs publisher (canonical copy shared across repos)
 scripts/verify_auth.py  # endpoint URL calculator
@@ -47,12 +51,12 @@ conda run -n obsidian-mcp pip install -r requirements-docs.txt   # once
 conda run -n obsidian-mcp zensical build --clean                 # site/ (git-ignored)
 ```
 
-Run locally without sync: `VAULT_PATH=... OBSIDIAN_SYNC_ENABLED=false HOST=127.0.0.1 MCP_API_KEY="$(openssl rand -hex 32)" python -m src.server_remote` (never an example key; without a key the server refuses any non-loopback HOST).
+Run locally without sync: `VAULT_PATH=... OBSIDIAN_SYNC_ENABLED=false HOST=127.0.0.1 MCP_API_KEY="$(openssl rand -hex 32)" python -m src.server_remote` (never an example key; without either credential the server refuses any non-loopback HOST).
 
 ## Conventions
 
 - **Tools** live in the `# MCP tools` section of `server.py`. Each tool is a plain function (`read_note`, ...) that tests call directly, plus a `*_tool` wrapper registered with `@mcp.tool(name=..., description=..., title=..., annotations={...})`. Descriptions are Markdown with `## Returns`, `## Use Cases`/`## Related Tools`, and the shared `_PATHS_NOTE`, `_EDIT_PROTOCOL`, `_ERRORS_NOTE` blocks.
-- **Envelope**: tool bodies go through `_run()`, which returns `{"ok": True, **payload}` or `{"ok": False, "error": {"code", "message", ...}}`. `VaultError` codes pass through (`conflict` carries `current_sha256`), `NoteNotFoundError` -> `not_found`, `ValueError` -> `invalid_argument`, anything else -> logged traceback + generic `internal_error`. Tools never raise.
+- **Envelope**: tool bodies go through `_run()`, which returns `{"ok": True, **payload}` or `{"ok": False, "error": {"code", "message", ...}}`. `VaultError` codes pass through (`conflict` carries `current_sha256`), `NoteNotFoundError` -> `not_found`, `ValueError` -> `invalid_argument`, anything else -> logged exception type + generic `internal_error`. Tools never raise.
 - **Annotations**: every tool sets `readOnlyHint`, `idempotentHint`, `openWorldHint: false`, and for writers `destructiveHint`. `test_every_tool_is_registered_with_annotations` pins them; update it when adding a tool.
 - **Threading**: tools are plain `def`, so FastMCP runs them in its threadpool. Never make a vault tool `async` without moving the I/O to a thread.
 - **Services** come from `get_vault()`, `get_link_index()`, `get_sync_supervisor()`; never construct them in tools. Tests call `server.reset_services()` around each test.

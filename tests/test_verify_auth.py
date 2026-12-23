@@ -51,6 +51,13 @@ class TestRedaction:
         # Health endpoint has no secrets and must survive untouched
         assert redacted["endpoints"]["health"] == result["endpoints"]["health"]
 
+    def test_redact_url_fields_independently(self):
+        result = verify_auth.calculate_mcp_url("a", "example.com")
+        redacted = verify_auth.redact_result(result)
+        assert redacted["endpoints"]["mcp"] == (
+            f"https://example.com/app/*/{redacted['api_key_hash']}/mcp"
+        )
+
     def test_redact_result_does_not_mutate_input(self):
         result = verify_auth.calculate_mcp_url(
             "supersecretapikey123", "example.com", True, "s"

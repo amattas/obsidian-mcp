@@ -9,3 +9,12 @@ exclude = ["*.md"]
 # BLE001: MCP tool handlers and service boundaries deliberately catch Exception,
 # log it, and return an error payload so one failing feed/tool call cannot crash the server.
 extend-ignore = ["BLE001"]
+
+# The external plugin runs in Hermes's interpreter, independently of the server.
+[per-file-target-version]
+"integrations/hermes/**/*.py" = "py311"
+"tests/hermes/*.py" = "py311"
+
+[lint.per-file-ignores]
+# Hermes keys directory providers by their installation directory.
+"integrations/hermes/obsidian-shared/__init__.py" = ["N999"]
