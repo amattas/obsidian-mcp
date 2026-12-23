@@ -4,7 +4,7 @@ through a confined, memory-only Vault.
 Any `.md` note under `Agents/Memories/`, at any depth, is a memory whose title is
 its filename stem; titles are unique outside `Deleted/`. Identity is the
 `memory_id` property (a random UUID), so a rename or move in Obsidian keeps it.
-The first scan that sees a note without one stamps a fresh ID into it. The
+The first regular scan stamps a fresh ID. Restricted scans skip unassigned notes. The
 server never guesses identity; agents resolve issues through the tools. Our
 other properties are namespaced (`memory_scope`, ...) so they never collide
 with the user's own; `tags` and `categories` are the user's list properties,
@@ -15,13 +15,14 @@ import json
 import logging
 import re
 import unicodedata
-from collections import defaultdict
+from collections import Counter, defaultdict
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from hashlib import sha256
 from typing import Any
 from uuid import uuid4
 
+from . import recall
 from . import vault as vault_module
 from .vault import MEMORY_ROOT, Vault, VaultError
 
@@ -65,6 +66,8 @@ _NOT_TEXT = re.compile(
 _YAML_INDICATORS = frozenset("[]{}&*!|>%@`#'\",?:-")
 # How many notes one request stamps; the rest are pending_id until a later call.
 _MAX_STAMPS = 500
+# Cumulative Markdown bytes per inventory in recall and the limited store.
+_MAX_SCAN_BYTES = 32 * 1024 * 1024
 type Record = dict[str, Any]
 logger = logging.getLogger(__name__)
 
@@ -624,12 +627,20 @@ def _scoped_files(
     return {"files": keep, **({"other_files": hidden} if hidden else {})}
 
 
-def _in_scope(issues: list[Record], key: str | None) -> list[Record]:
+def _in_scope(
+    issues: list[Record], key: str | None, *, summary: bool = False
+) -> list[Record]:
     """Issues as a caller in scope `key` sees them: none about another project's
     notes, and only a count of another project's files in a shared issue."""
-    view = []
+    view: list[Record] = []
     for issue in issues:
         if issue["_project"] not in (None, key):
+            continue
+        if summary:
+            # Do not expand one copy list per duplicate for limited clients.
+            view.append(
+                {k: issue[k] for k in ("reason", "blocking", "detail") if k in issue}
+            )
             continue
         public = {k: v for k, v in issue.items() if not k.startswith("_")}
         if "_file_projects" in issue:
@@ -652,6 +663,14 @@ class _Inventory:
     entries: int = 0
     unstamped: int = 0  # notes a read-only scan left without memory_id
     vanished: int = 0  # notes listed by the walk but gone when read
+    remaining_bytes: int | None = None  # limited scans only
+
+    def reserve(self, size: int) -> None:
+        """A restricted write must also fit on the next scan."""
+        if self.remaining_bytes is not None:
+            if size > self.remaining_bytes:
+                raise VaultError("too_large", "Memory scan exceeds byte limit")
+            self.remaining_bytes -= size
 
     def listed(self) -> list[_Note]:
         """Notes the scanning tools return: every one no blocking issue names."""
@@ -729,8 +748,11 @@ def _candidates(records: list[Record]) -> list[Record]:
 class MemoryStore:
     """Memories as readable notes. Removal leaves a content-free tombstone in Deleted/."""
 
-    def __init__(self, vault: Vault) -> None:
+    def __init__(self, vault: Vault, *, assign_ids: bool = True) -> None:
         self._vault = vault
+        # Restricted clients may create new records but never modify unrelated
+        # notes while scanning, even under the write lock or on a negative lookup.
+        self._assign_ids = assign_ids
 
     # -- reading ------------------------------------------------------------ #
 
@@ -796,7 +818,7 @@ class MemoryStore:
         issues. Two or more files storing one memory_id are a blocking
         duplicate_id; an issue naming a memory_id blocks that ID (not listed,
         not addressable by ID) unless it is a duplicate_title."""
-        inv = _Inventory()
+        inv = _Inventory(remaining_bytes=None if self._assign_ids else _MAX_SCAN_BYTES)
         files, inv.entries, inv.vanished = self._walk()
         groups: dict[str, list[_Note]] = defaultdict(list)
         stamped = pending = 0
@@ -810,6 +832,7 @@ class MemoryStore:
                 else:
                     inv.issues.append(_issue(rel, exc.code, None))
                 continue
+            inv.reserve(found.size)
             if _is_folder_note(rel, found.text):
                 inv.hold(rel, None, found.sha256, reported=False)
                 continue
@@ -829,6 +852,19 @@ class MemoryStore:
                 inv.issues.append(_issue(rel, "foreign_file", None))
                 continue
             if note.record["memory_id"] is None:
+                if not self._assign_ids:
+                    owner = note.record["project"]
+                    inv.issues.append(
+                        _issue(
+                            rel,
+                            "pending_id",
+                            None,
+                            project=owner,
+                            detail="Run list_memories on the full server to assign IDs",
+                        )
+                    )
+                    inv.hold(rel, None, found.sha256, owner)
+                    continue
                 if not stamp:
                     inv.unstamped += 1
                     continue
@@ -977,6 +1013,10 @@ class MemoryStore:
                 if not inv.blocked_in[memory_id] & {None, key}:
                     # Another project's ID: as unknown as a missing one.
                     raise VaultError("not_found", "Memory not found")
+                if not self._assign_ids:
+                    raise VaultError(
+                        "conflict", "Resolve this memory on the full server"
+                    )
                 copies = inv.copies.get(memory_id)
                 shown = (
                     _scoped_files(
@@ -1031,6 +1071,11 @@ class MemoryStore:
             raise VaultError("not_found", "Memory not found")
         if note.record["project"] != key:
             raise ValueError("Write global memories without a project")
+        if (
+            not self._assign_ids
+            and len(note.record.get("content") or "") > _MAX_CONTENT
+        ):
+            raise VaultError("too_large", "Review oversized notes in Obsidian")
         return note
 
     @staticmethod
@@ -1100,8 +1145,8 @@ class MemoryStore:
             notes.append(note)
         return notes
 
-    @staticmethod
     def _page(
+        self,
         records: list[Record],
         inv: _Inventory,
         project: str | None,
@@ -1109,7 +1154,7 @@ class MemoryStore:
         limit: int,
     ) -> Record:
         """One page of the caller's view; the snapshot covers that view only."""
-        issues = _in_scope(inv.issues, _project(project))
+        issues = _in_scope(inv.issues, _project(project), summary=not self._assign_ids)
         revisions = [(r["memory_id"], r["sha256"], r["path"]) for r in records]
         return {
             "snapshot_sha256": sha256(
@@ -1119,6 +1164,27 @@ class MemoryStore:
             "total": len(records),
             "issues": issues,
         }
+
+    def recall(
+        self,
+        query: str,
+        project: str | None = None,
+        limit: int = 4,
+        max_chars: int = 3600,
+    ) -> Record:
+        """Rank only live, visible, unblocked records. Never assign missing IDs."""
+        key = _project(project)
+        terms = recall.terms(query, limit, max_chars)
+        if not terms:
+            return {"memories": [], "total": 0, "issues": {}}
+        inv = MemoryStore(self._vault, assign_ids=False)._scan()
+        records = (n.record for n in self._matching(inv, key, False, None, None))
+        matches, total = recall.rank(records, terms, limit, max_chars)
+        # Count visible issues without expanding file lists or exposing paths.
+        counts = Counter(
+            i["reason"] for i in inv.issues if i["_project"] in (None, key)
+        )
+        return {"memories": matches, "total": total, "issues": dict(counts)}
 
     def search(
         self,
@@ -1270,6 +1336,7 @@ class MemoryStore:
 
     def _rewrite(
         self,
+        inv: _Inventory,
         note: _Note,
         content: str | None,
         title: str | None,
@@ -1290,6 +1357,8 @@ class MemoryStore:
         text = self._render(
             mid, old["project"], note.kept, content, tags=tags, categories=categories
         )
+        if not self._assign_ids:
+            inv.reserve(len(text.encode()) - note.size)
         result = self._vault.write_file(path, text, expected_sha256=old["sha256"])
         relocate = (
             not _in_deleted(old["path"])
@@ -1371,6 +1440,8 @@ class MemoryStore:
             text = self._render(
                 uuid4().hex, key, [], body, tags=new_tags, categories=new_categories
             )
+            if not self._assign_ids:
+                inv.reserve(len(text.encode()))
             result = self._vault.create_file(f"{parent}/{name}.md", text)
             return self._record(result, text)
 
@@ -1395,7 +1466,9 @@ class MemoryStore:
                 self._title_free(
                     inv, name, note.record["project"], own=note.record["path"]
                 )
-            record, renamed = self._rewrite(note, body, name, new_tags, new_categories)
+            record, renamed = self._rewrite(
+                inv, note, body, name, new_tags, new_categories
+            )
         return record if renamed is None else {**record, "renamed": renamed}
 
     def remove(
@@ -1415,7 +1488,7 @@ class MemoryStore:
                 self._revision(note, expected_sha256)
                 return self._remove_copy(note)
             self._revision(note, expected_sha256)
-            record, moved = self._rewrite(note, None, None)
+            record, moved = self._rewrite(inv, note, None, None)
         return {**record, "moved": moved is not False}
 
     def optimize(
@@ -1440,7 +1513,7 @@ class MemoryStore:
             )
             return {
                 "candidates": _candidates(records),
-                "issues": _in_scope(inv.issues, key),
+                "issues": _in_scope(inv.issues, key, summary=not self._assign_ids),
             }
         if not changes or len(changes) > 100:
             raise ValueError("Supply 1 to 100 proposed changes")
@@ -1481,7 +1554,9 @@ class MemoryStore:
             for edit in preview:
                 where = edit["before"]["path"]
                 try:
-                    applied.append(self._rewrite(notes[where], edit["after"], None)[0])
+                    applied.append(
+                        self._rewrite(inv, notes[where], edit["after"], None)[0]
+                    )
                 except (VaultError, OSError) as exc:
                     raise VaultError(
                         "conflict",

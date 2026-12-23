@@ -2,12 +2,13 @@
 
 This guide shows how to run the Obsidian MCP server, link it to your Obsidian Sync vault and connect an MCP client.
 
+For a memory-only client, follow the [Hermes installation guide](hermes.md). The instructions below enable full vault access.
+
 ## Quick start with Docker
 
 ```bash
 # Create .env next to docker-compose.yml with MCP_API_KEY and MD5_SALT
-# (see Configuration for every variable). MCP_API_KEY is required: without it
-# the container refuses to start, because it binds 0.0.0.0 inside.
+# Use MCP_MEMORY_TOKEN instead for memory-only access.
 
 docker compose up -d      # builds the image if needed
 docker compose logs -f    # watch startup; Ctrl-C to leave
@@ -18,7 +19,7 @@ The container serves on `127.0.0.1:8080`, keeps the vault and the `ob` state on 
 Calculate your endpoint URL:
 
 ```bash
-python scripts/verify_auth.py --api-key "$MCP_API_KEY" --md5-salt "$MD5_SALT" --domain localhost:8080 --no-https --show-secrets
+python scripts/verify_auth.py --domain localhost:8080 --no-https   # reads exported variables
 ```
 
 Key endpoints:

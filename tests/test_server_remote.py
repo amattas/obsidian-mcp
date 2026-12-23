@@ -11,7 +11,7 @@ import sys
 import threading
 import time
 import urllib.parse
-from collections.abc import Callable, Iterator
+from collections.abc import AsyncIterator, Callable, Iterator
 from contextlib import contextmanager
 from http import HTTPStatus
 from pathlib import Path
@@ -39,6 +39,7 @@ verify_auth = importlib.util.module_from_spec(_SPEC)
 _SPEC.loader.exec_module(verify_auth)
 
 KEY = "test-api-key_0123456789"
+MEMORY_TOKEN = "synthetic_token_for_HTTP_tests_only-12345"
 SALT = "pepper"
 HASH = verify_auth.calculate_mcp_url(KEY, "testserver", False, SALT)["api_key_hash"]
 MCP_PATH = f"/app/{KEY}/{HASH}/mcp"
@@ -129,6 +130,7 @@ def fresh_log_redaction(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
 def _isolated(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     monkeypatch.setenv("VAULT_PATH", str(tmp_path / "vault"))
     monkeypatch.delenv("MAX_FILE_BYTES", raising=False)
+    monkeypatch.delenv("MCP_MEMORY_PROJECT", raising=False)
     for name in ("_vault", "_link_index", "_sync_supervisor"):
         monkeypatch.setattr(server, name, None)
 
@@ -551,13 +553,23 @@ def test_no_asgi_app_is_built_at_import() -> None:
     ]
 
 
-_SERVER_ENV = ("MCP_API_KEY", "MD5_SALT", "HOST", "PORT")
+_SERVER_ENV = (
+    "MCP_API_KEY",
+    "MD5_SALT",
+    "MCP_MEMORY_TOKEN",
+    "MCP_MEMORY_ACCESS",
+    "MCP_MEMORY_PROJECT",
+    "MCP_MAX_REQUEST_BYTES",
+    "HOST",
+    "PORT",
+)
 
 
 @pytest.mark.parametrize(
     ("env", "host", "port"),
     [
         ({"MCP_API_KEY": KEY, "MD5_SALT": SALT}, "0.0.0.0", 8080),
+        ({"MCP_MEMORY_TOKEN": MEMORY_TOKEN}, "0.0.0.0", 8080),
         ({"MCP_API_KEY": KEY, "HOST": "", "PORT": "9001"}, "0.0.0.0", 9001),
         ({"HOST": "127.0.0.1"}, "127.0.0.1", 8080),  # keyless on loopback
         # HOST is normalized once (trimmed, lower case, one pair of IPv6 brackets
@@ -570,6 +582,7 @@ _SERVER_ENV = ("MCP_API_KEY", "MD5_SALT", "HOST", "PORT")
     ],
     ids=[
         "keyed-defaults",
+        "memory-only",
         "empty-host-means-default",
         "keyless-loopback",
         "keyless-bracketed-v6",
@@ -610,6 +623,9 @@ def test_main_builds_the_app_from_env_and_never_logs_secrets(
     assert f"{base}/{'mcp' if 'MCP_API_KEY' not in env else 'app/'}" in caplog.text
     assert KEY not in caplog.text
     assert HASH not in caplog.text
+    assert MEMORY_TOKEN not in caplog.text
+    if "MCP_MEMORY_TOKEN" in env:
+        assert "UNAUTHENTICATED" not in caplog.text
 
 
 @pytest.fixture
@@ -1043,3 +1059,230 @@ def test_initialize_services_rejects_bad_config(
         monkeypatch.setenv(name, value)
     with pytest.raises(error):
         server.initialize_services()
+
+
+@pytest.mark.parametrize("key", [None, KEY])
+def test_memory_token_exposes_only_memory_tools(key: str | None) -> None:
+    headers = {**MCP_HEADERS, "Authorization": f"bEaReR {MEMORY_TOKEN}"}
+    tools = {"jsonrpc": "2.0", "method": "tools/list", "params": {}, "id": 7}
+    with running(api_key=key, memory_token=MEMORY_TOKEN) as client:
+        assert client.get("/app/health").json()["initialized"] is False
+        auth = client.post("/mcp", headers=headers, json=INITIALIZE)
+        assert auth.status_code == 200
+        assert client.get("/app/health").json()["initialized"] is True
+        limited = client.post("/mcp", headers=headers, json=tools)
+        full = client.post(MCP_PATH, headers=MCP_HEADERS, json=tools)
+        missing = client.post("/mcp/", headers=headers, json=INITIALIZE)
+    assert limited.status_code == 200
+    assert "recall_memories" in limited.text
+    assert "read_note" not in limited.text
+    assert "add_memory" not in limited.text
+    assert full.status_code == (200 if key else 404)
+    assert ("read_note" in full.text) == bool(key)
+    assert missing.status_code == 404
+    for response in (auth, limited, full, missing):
+        assert MEMORY_TOKEN not in response.text
+        assert_security_headers(response)
+        assert_no_secrets(response)
+
+
+@pytest.mark.parametrize(
+    "authorization",
+    [
+        [],
+        ["Basic " + MEMORY_TOKEN],
+        ["Bearer " + MEMORY_TOKEN.swapcase()],
+        ["Bearer " + MEMORY_TOKEN, "Bearer " + MEMORY_TOKEN],
+        ["Bearer " + MEMORY_TOKEN + ",Bearer " + MEMORY_TOKEN],
+        ["Bearer " + KEY],
+    ],
+)
+def test_memory_token_rejected_before_body_and_initialization(
+    authorization: list[str], tmp_path: Path
+) -> None:
+    with running(
+        api_key=None,
+        memory_token=MEMORY_TOKEN,
+        host="127.0.0.1",
+        max_request_bytes=1,
+    ) as client:
+        headers = [("Authorization", value) for value in authorization]
+        rejected = client.post("/mcp", json=INITIALIZE, headers=headers)
+        assert rejected.status_code == 401
+        assert rejected.headers["www-authenticate"] == "Bearer"
+        assert rejected.content == b""
+        assert_security_headers(rejected)
+        assert client.get("/app/health").json()["initialized"] is False
+    assert not (tmp_path / "vault").exists()
+
+
+@pytest.mark.parametrize(
+    "token", ["a" * 31, "x" * 257, "é" * 40, "-" * 32, MEMORY_TOKEN + "\n", HASH]
+)
+def test_invalid_memory_credentials_are_never_echoed(
+    token: str, caplog: pytest.LogCaptureFixture
+) -> None:
+    with pytest.raises(SystemExit) as exc:
+        server_remote.create_app(KEY, SALT, memory_token=token)
+    assert "MCP_MEMORY_TOKEN" in str(exc.value)
+    assert token.strip() not in str(exc.value) + caplog.text
+
+
+def test_memory_token_must_be_independent() -> None:
+    with pytest.raises(SystemExit, match="MCP_MEMORY_TOKEN"):
+        server_remote.create_app(MEMORY_TOKEN, memory_token=MEMORY_TOKEN)
+    with pytest.raises(SystemExit, match="MCP_MEMORY_ACCESS"):
+        server_remote.create_app(None, memory_token=MEMORY_TOKEN, memory_access="all")
+
+
+def test_memory_token_redacted_on_every_logger(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    server_remote.create_app(None, memory_token=MEMORY_TOKEN)
+    with late_fastmcp_handler(monkeypatch) as stream:
+        logging.getLogger("fastmcp").warning("Bearer %s", MEMORY_TOKEN)
+    assert stream.getvalue() == "fastmcp Bearer [REDACTED]\n"
+
+
+@pytest.mark.parametrize("length", ["0", "-5", "not-a-number"])
+def test_bad_request_limit_refused_at_startup(
+    monkeypatch: pytest.MonkeyPatch, length: str
+) -> None:
+    monkeypatch.setenv("MCP_MAX_REQUEST_BYTES", length)
+    with pytest.raises(SystemExit, match="MCP_MAX_REQUEST_BYTES"):
+        server_remote.main()
+
+
+@pytest.mark.parametrize("use_token", [True, False])
+def test_content_length_limit_before_initialization(use_token: bool) -> None:
+    headers = dict(MCP_HEADERS)
+    if use_token:
+        headers["Authorization"] = f"Bearer {MEMORY_TOKEN}"
+    with running(memory_token=MEMORY_TOKEN, max_request_bytes=32) as client:
+        response = client.post(
+            "/mcp" if use_token else MCP_PATH, headers=headers, json=INITIALIZE
+        )
+        assert response.status_code == 413
+        assert_security_headers(response)
+        assert client.get("/app/health").json()["initialized"] is False
+
+
+def test_request_limit_checks_streamed_bytes() -> None:
+    app = server_remote.create_app(
+        KEY, SALT, supervisor_factory=FakeSupervisor, max_request_bytes=16
+    )
+
+    async def chunks() -> AsyncIterator[bytes]:
+        yield b"1" * 8
+        yield b"2" * 9
+
+    async def scenario() -> None:
+        async with (
+            app.router.lifespan_context(app),
+            httpx2.AsyncClient(
+                transport=httpx2.ASGITransport(app=app), base_url="http://t"
+            ) as client,
+        ):
+            response = await client.post(MCP_PATH, content=chunks())
+            assert response.status_code == 413
+            assert_security_headers(response)
+            health = await client.get("/app/health")
+            assert health.json()["initialized"] is False
+
+    asyncio.run(scenario())
+
+
+def test_tarpit_capacity_is_bounded(monkeypatch: pytest.MonkeyPatch) -> None:
+    app = server_remote.create_app(KEY, SALT, supervisor_factory=FakeSupervisor)
+    monkeypatch.setattr(server_remote, "MAX_TARPITS", 1)
+
+    async def scenario() -> None:
+        entered, release = asyncio.Event(), asyncio.Event()
+
+        async def wait(seconds: float) -> None:
+            entered.set()
+            await release.wait()
+
+        monkeypatch.setattr(server_remote, "_sleep", wait)
+        async with (
+            app.router.lifespan_context(app),
+            httpx2.AsyncClient(
+                transport=httpx2.ASGITransport(app=app), base_url="http://t"
+            ) as client,
+        ):
+            first = asyncio.create_task(client.get("/app/unknown"))
+            try:
+                await asyncio.wait_for(entered.wait(), 2)
+                second = await asyncio.wait_for(client.get("/app/unknown"), 2)
+                assert second.status_code == 404
+                assert_security_headers(second)
+                assert not first.done()
+            finally:
+                release.set()
+                assert (await first).status_code == 404
+
+    asyncio.run(scenario())
+
+
+def test_memory_endpoint_rejects_browser_requests() -> None:
+    headers = {
+        "Authorization": f"Bearer {MEMORY_TOKEN}",
+        "Origin": "https://example.org",
+        **MCP_HEADERS,
+    }
+    with running(api_key=None, memory_token=MEMORY_TOKEN) as client:
+        response = client.post("/mcp", headers=headers, json=INITIALIZE)
+        assert response.status_code == 403
+        assert_security_headers(response)
+        assert client.get("/app/health").json()["initialized"] is False
+
+
+def test_memory_invalid_project_refused_without_logging_project(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    invalid = "https://example.org/noncanonical"
+    monkeypatch.setenv("MCP_MEMORY_PROJECT", invalid)
+    with pytest.raises(SystemExit) as exc:
+        server_remote.create_app(None, memory_token=MEMORY_TOKEN)
+    assert invalid not in str(exc.value) + caplog.text
+
+
+def test_body_timeout_precedes_initialization(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(server_remote, "BODY_TIMEOUT_SECONDS", 0.01)
+    app = server_remote.create_app(KEY, SALT, supervisor_factory=FakeSupervisor)
+
+    async def delayed() -> AsyncIterator[bytes]:
+        await REAL_SLEEP(1)
+        yield b"{}"
+
+    async def scenario() -> None:
+        async with (
+            app.router.lifespan_context(app),
+            httpx2.AsyncClient(
+                transport=httpx2.ASGITransport(app=app), base_url="http://t"
+            ) as client,
+        ):
+            response = await client.post(MCP_PATH, content=delayed())
+            assert response.status_code == 408
+            assert_security_headers(response)
+            health = await client.get("/app/health")
+            assert health.json()["initialized"] is False
+
+    asyncio.run(scenario())
+
+
+def test_initialization_error_details_withheld(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    detail = "private-note.md"
+
+    def unavailable() -> None:
+        raise OSError(detail)
+
+    monkeypatch.setattr(server, "initialize_services", unavailable)
+    headers = {**MCP_HEADERS, "Authorization": f"Bearer {MEMORY_TOKEN}"}
+    with running(api_key=None, memory_token=MEMORY_TOKEN) as client:
+        response = client.post("/mcp", headers=headers, json=INITIALIZE)
+    assert response.status_code == 503
+    assert detail not in response.text + caplog.text
+    assert_security_headers(response)

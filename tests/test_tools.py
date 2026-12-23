@@ -46,6 +46,7 @@ def root(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
 # name: (readOnlyHint, destructiveHint, idempotentHint)
 EXPECTED_TOOLS = {
     "add_memory": (False, False, False),
+    "recall_memories": (True, None, True),
     "search_memories": (False, False, True),  # may stamp a memory_id
     "list_memories": (False, False, True),
     "get_memory": (False, False, True),
@@ -288,7 +289,8 @@ def test_unexpected_error_is_logged_and_generic(root, monkeypatch, caplog):
     assert result["error"]["code"] == "internal_error"
     assert str(root) not in result["error"]["message"]
     assert "OSError" not in result["error"]["message"]
-    assert any(r.exc_info and "read_note" in r.getMessage() for r in caplog.records)
+    assert any("read_note" in r.getMessage() for r in caplog.records)
+    assert str(root) not in caplog.text and "disk on fire" not in caplog.text
 
 
 # --------------------------------------------------------------------------- read

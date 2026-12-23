@@ -1,13 +1,15 @@
 """
 Obsidian MCP Remote Server - exposes HTTP endpoint for remote MCP access
-Supports dual-factor path-based authentication: /app/{MCP_API_KEY}/{sha256(MD5_SALT+key)}
-Without MCP_API_KEY it serves unauthenticated at /mcp, and refuses to start unless
-HOST is a loopback address. Start it only with `python -m src.server_remote`.
+The full vault uses path authentication at /app/{MCP_API_KEY}/{sha256(MD5_SALT+key)}.
+The optional, independent memory-only endpoint uses a bearer token at /mcp.
+With neither credential, the full vault is available only on a loopback bind.
+Start it only with `python -m src.server_remote`.
 Designed to run behind a TLS-terminating gateway; supervises `ob sync` in its lifespan
 """
 
 import asyncio
 import hashlib
+import hmac
 import ipaddress
 import logging
 import os
@@ -15,14 +17,15 @@ import re
 import socket
 import urllib.parse
 from collections.abc import AsyncIterator, Callable, Mapping
-from contextlib import asynccontextmanager
+from contextlib import AsyncExitStack, asynccontextmanager
 from typing import Any, Protocol
 
-from dotenv import load_dotenv
 from fastapi import FastAPI, Request
 from fastapi.responses import Response
 from fastmcp.server.http import HostOriginGuardMiddleware
 from starlette.datastructures import MutableHeaders
+from starlette.requests import ClientDisconnect
+from starlette.routing import Route
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 # server loads .env/.env.local (without overriding the environment) and configures
@@ -32,21 +35,20 @@ from ._version import __version__
 from .server import mcp
 from .services.sync import SyncState
 
-# Load environment variables
-load_dotenv(".env.local")
-load_dotenv(".env")
-
 logger = logging.getLogger(__name__)
 
 SERVER_NAME = "ObsidianMCP"
 HEALTH_PATH = "/app/health"
 # Default bind (HOST unset): all interfaces, as container orchestration needs. That
-# requires MCP_API_KEY; without a key create_app() refuses any non-loopback bind.
+# requires a credential. create_app() refuses any unauthenticated public bind.
 # The literal has its own line: bandit checks every string on a `nosec B104` line.
 DEFAULT_HOST = "0.0.0.0"  # nosec B104
 DEFAULT_PORT = "8080"
 # Delay before answering a 404 under /app/ (anti-brute-force).
 TARPIT_SECONDS: float = 30.0
+MAX_TARPITS = 64
+DEFAULT_MAX_REQUEST_BYTES = 4 * 1024 * 1024  # Match the MCP SDK default.
+BODY_TIMEOUT_SECONDS = 30.0
 # Indirection so tests can observe the tarpit (and its duration) without waiting.
 _sleep = asyncio.sleep
 
@@ -201,7 +203,7 @@ def _is_asgi_mapping(mapping: Mapping[Any, object]) -> bool:
 
 
 class _SecretRedactingFilter(logging.Filter):
-    """Keeps request targets and the path secrets out of the logs.
+    """Keeps request targets and credentials out of the logs.
 
     Applied to every record as it is created (see _RedactingRecordFactory), not
     attached to particular loggers or handlers.
@@ -219,7 +221,7 @@ class _SecretRedactingFilter(logging.Filter):
 
     Everything else (other messages and arguments, including other mappings with a
     `path` key, exception text and stack info) has no structure to allowlist: there
-    the exact key and hash are masked, case-insensitively and after up to three
+    the exact credentials are masked, case-insensitively and after up to three
     percent-decodes, by the text each value renders to. If one survives in the
     formatted message (split across arguments, or produced by a `%r` repr) the
     record is flattened to its masked message. Every step is total over argument
@@ -418,9 +420,8 @@ class _ServiceState:
                     await asyncio.to_thread(server.initialize_services)
                 except Exception as exc:
                     logger.error(
-                        "Service initialization failed (%s: %s); retrying on the next request",
+                        "Service initialization failed (%s); retrying on the next request",
                         type(exc).__name__,
-                        exc,
                     )
                     return False
                 self.initialized = True
@@ -428,25 +429,102 @@ class _ServiceState:
         return True
 
 
-class LazyInitApp:
-    """Wraps the mounted MCP app: initializes services on its first request, 503 if
-    that fails.
+class _MCPIngress:
+    """Authenticate, bound the incoming request, then initialize the vault.
 
-    It sits inside the mount, so only requests the router has already matched to
-    the authenticated prefix (or to "/" without a key) ever trigger initialization
-    or see a 503. Every other path, health included, is routed past it, so the
-    tarpit answers a wrong guess identically whether or not initialization works.
+    A bearer credential applies to the exact memory route. The other mount is
+    already gated by the secret path or the loopback Host/Origin guard.
     """
 
-    def __init__(self, app: ASGIApp, state: _ServiceState) -> None:
+    def __init__(
+        self,
+        app: ASGIApp,
+        state: _ServiceState,
+        max_bytes: int,
+        *,
+        token: str | None = None,
+    ) -> None:
         self.app = app
         self.state = state
+        self.max_bytes = max_bytes
+        self._token = token.encode("ascii") if token else None
+
+    def _authorized(self, scope: Scope) -> bool:
+        if self._token is None:
+            return True
+        values = [v for k, v in scope["headers"] if k.lower() == b"authorization"]
+        if len(values) != 1:
+            return False
+        scheme, _, value = values[0].partition(b" ")
+        return scheme.lower() == b"bearer" and hmac.compare_digest(
+            value.lstrip(b" "), self._token
+        )
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
-        if scope["type"] == "http" and not await self.state.ensure_initialized():
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+        # The memory token is for machine clients. Reject requests from
+        # browser contexts before checking any credentials.
+        if self._token and any(k.lower() == b"origin" for k, _ in scope["headers"]):
+            await Response(status_code=403)(scope, receive, send)
+            return
+        if not self._authorized(scope):
+            await Response(status_code=401, headers={"WWW-Authenticate": "Bearer"})(
+                scope, receive, send
+            )
+            return
+
+        # Neither the MCP framework nor tools should receive the credential.
+        scope = {
+            **scope,
+            "headers": [
+                (k, v) for k, v in scope["headers"] if k.lower() != b"authorization"
+            ],
+        }
+        request = Request(scope, receive)
+        lengths = request.headers.getlist("content-length")
+        if lengths:
+            if len(lengths) != 1 or not re.fullmatch(r"[0-9]{1,20}", lengths[0]):
+                await Response(status_code=400)(scope, receive, send)
+                return
+            if int(lengths[0]) > self.max_bytes:
+                await Response(status_code=413)(scope, receive, send)
+                return
+
+        # Check actual bytes, including requests with no Content-Length. The
+        # body of an MCP request is a single JSON document. Leave SSE outbound
+        # responses and disconnect events untouched.
+        body = bytearray()
+        try:
+            async with asyncio.timeout(BODY_TIMEOUT_SECONDS):
+                async for chunk in request.stream():
+                    if len(body) + len(chunk) > self.max_bytes:
+                        await Response(status_code=413)(scope, receive, send)
+                        return
+                    body.extend(chunk)
+        except ClientDisconnect:
+            return
+        except TimeoutError:
+            await Response(status_code=408)(scope, receive, send)
+            return
+
+        if not await self.state.ensure_initialized():
             await Response(status_code=503)(scope, receive, send)
             return
-        await self.app(scope, receive, send)
+
+        consumed = False
+
+        async def replay() -> Message:
+            nonlocal consumed
+            if consumed:
+                return await receive()
+            consumed = True
+            payload = bytes(body)
+            body.clear()
+            return {"type": "http.request", "body": payload, "more_body": False}
+
+        await self.app(scope, replay, send)
 
 
 class _SyncHandle:
@@ -490,41 +568,51 @@ def create_app(
     md5_salt: str = "",
     *,
     host: str = DEFAULT_HOST,
+    memory_token: str | None = None,
+    memory_access: str = "read",
+    max_request_bytes: int = DEFAULT_MAX_REQUEST_BYTES,
     supervisor_factory: Callable[[], SyncSupervisorLike] | None = None,
 ) -> FastAPI:
-    """Build the ASGI app.
+    """Build independent full-vault and memory-only routes.
 
-    With a key, MCP is served only under /app/{key}/{hash}/mcp. Without one it is
-    served unauthenticated at /mcp, and only if `host` (the address the server will
-    bind) is loopback; otherwise this raises SystemExit with a message for stderr.
+    Configuring a memory token disables unauthenticated loopback access, even
+    when no full-vault key is set. An invalid credential always stops startup.
     """
+    if max_request_bytes < 1:
+        raise SystemExit("MCP_MAX_REQUEST_BYTES must be a positive integer.")
+    if memory_access not in {"read", "edit", "manage"}:
+        raise SystemExit("MCP_MEMORY_ACCESS must be read, edit or manage.")
     if api_key:
-        # Use dual-factor path-based authentication if API key is set
-        logger.info("MCP_API_KEY is set - using dual-factor path-based authentication")
         validate_api_key(api_key)
+    api_key_hash = compute_api_key_hash(api_key, md5_salt) if api_key else ""
+    if memory_token and (
+        not 32 <= len(memory_token) <= 256
+        or not _API_KEY_PATTERN.fullmatch(memory_token)
+        or memory_token in (api_key, api_key_hash, md5_salt)
+    ):
+        raise SystemExit(
+            "MCP_MEMORY_TOKEN must be independent of path credentials. "
+            "Use 32 to 256 ASCII letters, digits, '-' or '_', with at least one "
+            "letter or digit (for example, openssl rand -hex 32)."
+        )
 
-        # Calculate hash of API key with optional salt for additional security layer
-        if md5_salt:
-            logger.info("Using MD5 salt from MD5_SALT environment variable")
-        else:
-            logger.warning("No MD5_SALT configured - using unsalted hash")
-        api_key_hash = compute_api_key_hash(api_key, md5_salt)
-        # Encoded spellings need no entry: the filter also checks decoded text.
-        _install_log_redaction(api_key, api_key_hash)
-        mount_path = f"/app/{api_key}/{api_key_hash}"
-    else:
+    loopback_only = not api_key and not memory_token
+    if loopback_only:
         if not is_loopback_host(host):
             raise SystemExit(
                 f"Refusing to start: MCP_API_KEY is not set and HOST={host!r} is not a "
-                "loopback address. Set MCP_API_KEY (and MD5_SALT) to serve on this "
-                "address, or set HOST=127.0.0.1 (or ::1, localhost) to serve "
-                "unauthenticated on this machine only."
+                "loopback address. Set MCP_API_KEY (and MD5_SALT) for full access or "
+                "MCP_MEMORY_TOKEN for memory access, or set HOST=127.0.0.1 "
+                "(or ::1, localhost) to serve unauthenticated on this machine only."
             )
-        logger.warning(
-            "MCP_API_KEY not set - serving UNAUTHENTICATED on loopback address %s",
-            host,
+        logger.warning("Serving UNAUTHENTICATED on loopback address %s", host)
+    else:
+        _install_log_redaction(
+            api_key or "", api_key_hash, memory_token or "", md5_salt
         )
-        mount_path = ""
+        if api_key and not md5_salt:
+            logger.warning("No MD5_SALT configured - using unsalted hash")
+    mount_path = f"/app/{api_key}/{api_key_hash}" if api_key else ""
 
     if not os.getenv("VAULT_PATH"):
         logger.warning("VAULT_PATH not set - services will fail to initialize")
@@ -532,17 +620,40 @@ def create_app(
     services = _ServiceState()
     sync = _SyncHandle(supervisor_factory or (lambda: server.get_sync_supervisor()))
 
-    # Get the MCP HTTP app without a path since we'll mount it. Its own Host/Origin
-    # guard stays off: without a key the guard wraps the whole app instead (below),
-    # so it runs before lazy initialization and covers health too.
-    mcp_app = mcp.http_app(stateless_http=True, host_origin_protection=False)
-    # A trailing-slash redirect would echo the key and hash in a Location header.
-    mcp_app.router.redirect_slashes = False
+    # Build only enabled transports. The memory registry is separate, so
+    # permission checks never depend on inspecting incoming JSON-RPC methods.
+    vault_app = (
+        mcp.http_app(
+            stateless_http=True,
+            host_origin_protection=False,
+            max_request_body_size=max_request_bytes,
+        )
+        if api_key or loopback_only
+        else None
+    )
+    memory_app = None
+    if memory_token:
+        try:
+            memory_server = server.create_memory_mcp(memory_access)
+        except ValueError:
+            raise SystemExit("Invalid memory endpoint configuration.") from None
+        memory_app = memory_server.http_app(
+            path="/mcp",
+            stateless_http=True,
+            host_origin_protection=False,
+            max_request_body_size=max_request_bytes,
+        )
+    for endpoint in (vault_app, memory_app):
+        if endpoint is not None:
+            # A trailing-slash redirect could echo path secrets in Location.
+            endpoint.router.redirect_slashes = False
 
     @asynccontextmanager
     async def lifespan(app: FastAPI) -> AsyncIterator[None]:
-        # REQUIRED: run the MCP app's lifespan (its session manager) around ours
-        async with mcp_app.lifespan(app):
+        async with AsyncExitStack() as stack:
+            for endpoint in (vault_app, memory_app):
+                if endpoint is not None:
+                    await stack.enter_async_context(endpoint.lifespan(app))
             # Sync starts in the background: the app is healthy before it settles.
             await sync.start()
             try:
@@ -560,7 +671,7 @@ def create_app(
         lifespan=lifespan,
     )
 
-    if not api_key:
+    if loopback_only:
         # DNS-rebinding guard for the keyless (loopback-only) server: a Host that is
         # not loopback (or the bound address) gets 421, a foreign or "null" Origin
         # 403. Outermost but for the headers, so it answers before lazy
@@ -586,21 +697,43 @@ def create_app(
             "sync": sync.state(),
         }
 
-    # Mount the MCP app at /app/{api_key}/{api_key_hash} (or / without a key).
-    # The MCP app has its internal route /mcp. Lazy initialization lives inside the
-    # mount (see LazyInitApp): an unauthenticated request never reaches it.
-    app.mount(mount_path or "/", LazyInitApp(mcp_app, services))
-
-    # Add a custom 404 handler with anti-brute-force delay
-    async def not_found_handler(request: Request, exc: Exception) -> Response:
-        path = request.url.path
-        if mount_path and path.startswith("/app/") and path != HEALTH_PATH:
-            # The path is never logged: a near-miss can carry the real key or hash.
-            logger.warning(
-                "Invalid authentication path attempted from %s",
-                request.client.host if request.client else "unknown",
+    if memory_app is not None:
+        # A Route passes the /mcp path unchanged to the inner ASGI router.
+        app.router.routes.append(
+            Route(
+                "/mcp",
+                _MCPIngress(
+                    memory_app, services, max_request_bytes, token=memory_token
+                ),
             )
-            await _sleep(TARPIT_SECONDS)
+        )
+    if vault_app is not None:
+        app.mount(
+            mount_path or "/", _MCPIngress(vault_app, services, max_request_bytes)
+        )
+
+    # This counter belongs to one event loop. Saturation returns the same
+    # empty 404 immediately instead of creating an unbounded queue of sleepers.
+    pending_tarpits = 0
+
+    async def not_found_handler(request: Request, exc: Exception) -> Response:
+        nonlocal pending_tarpits
+        path = request.scope["path"]
+        if (
+            mount_path
+            and path.startswith("/app/")
+            and path != HEALTH_PATH
+            and pending_tarpits < MAX_TARPITS
+        ):
+            pending_tarpits += 1
+            try:
+                logger.warning(
+                    "Invalid authentication path attempted from %s",
+                    request.client.host if request.client else "unknown",
+                )
+                await _sleep(TARPIT_SECONDS)
+            finally:
+                pending_tarpits -= 1
 
         # Return an empty 404 so any upstream (e.g. reverse proxy)
         # can render its own 404 page.
@@ -664,7 +797,7 @@ def main() -> None:
     """Serve over HTTP, configured from the environment (empty means unset).
 
     Every refusal to start exits 1 with one line on stderr, before any endpoint is
-    logged or uvicorn starts: invalid PORT, invalid key, no key on a non-loopback
+    logged or uvicorn starts: invalid PORT or credentials, no auth on a non-loopback
     HOST, or HOST/PORT that cannot be bound.
     """
     import uvicorn
@@ -674,23 +807,32 @@ def main() -> None:
     host = normalize_bind_host(os.getenv("HOST") or "") or DEFAULT_HOST
     port = port_from_env()
     api_key = os.getenv("MCP_API_KEY") or None
-    app = create_app(api_key, os.getenv("MD5_SALT", ""), host=host)
+    memory_token = os.getenv("MCP_MEMORY_TOKEN") or None
+    try:
+        max_bytes = int(os.getenv("MCP_MAX_REQUEST_BYTES") or DEFAULT_MAX_REQUEST_BYTES)
+    except ValueError:
+        raise SystemExit("MCP_MAX_REQUEST_BYTES must be a positive integer.") from None
+    app = create_app(
+        api_key,
+        os.getenv("MD5_SALT", ""),
+        host=host,
+        memory_token=memory_token,
+        memory_access=os.getenv("MCP_MEMORY_ACCESS") or "read",
+        max_request_bytes=max_bytes,
+    )
     _check_bindable(host, port)
 
     base = f"http://[{host}]:{port}" if ":" in host else f"http://{host}:{port}"
     if api_key:
-        logger.info(
-            "Starting Obsidian MCP remote server with dual-factor path authentication"
-        )
         logger.info("MCP endpoint: %s/app/%s/%s/mcp", base, _REDACTED, _REDACTED)
         logger.warning("Keep your API key secret and use HTTPS in production!")
         logger.info("Use scripts/verify_auth.py to calculate the correct endpoint URL")
-    else:
+    if memory_token:
+        logger.info("Memory-only MCP endpoint (bearer authorization): %s/mcp", base)
+    elif not api_key:
         logger.info("Starting Obsidian MCP remote server (UNAUTHENTICATED)")
         logger.info("MCP endpoint: %s/mcp", base)
-        logger.info(
-            "Note: Set MCP_API_KEY environment variable to enable authentication"
-        )
+        logger.info("Set MCP_API_KEY or MCP_MEMORY_TOKEN to require authentication")
     logger.info("Health check (public): %s%s", base, HEALTH_PATH)
     logger.info("Services will initialize lazily on first MCP request")
 

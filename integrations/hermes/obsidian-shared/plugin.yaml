@@ -1,0 +1,9 @@
+name: obsidian-shared
+version: 1.0.0
+description: Ranked, project-scoped recall and revision-checked writes through Obsidian MCP.
+optional_env:
+  - OBSIDIAN_SHARED_URL
+  - OBSIDIAN_SHARED_TOKEN
+  - OBSIDIAN_SHARED_PROJECT
+  - OBSIDIAN_SHARED_WRITES
+  - OBSIDIAN_SHARED_RECALL

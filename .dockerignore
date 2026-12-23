@@ -62,3 +62,7 @@ dist/
 
 # Docs build output
 site/
+
+# Client-only files and developer environments
+.venv/
+integrations/
