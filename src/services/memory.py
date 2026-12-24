@@ -1434,7 +1434,7 @@ class MemoryStore:
         new_tags, new_categories = _tags(tags) or [], _categories(categories) or []
         with self._vault.memory_write_lock():
             inv = self._inventory()
-            if inv.entries >= vault_module.MAX_LIST_ENTRIES:
+            if inv.entries + self._new_entries(parent) > vault_module.MAX_LIST_ENTRIES:
                 raise VaultError("too_large", "Memory directory at capacity")
             self._title_free(inv, name, key)
             text = self._render(
@@ -1444,6 +1444,25 @@ class MemoryStore:
                 inv.reserve(len(text.encode()))
             result = self._vault.create_file(f"{parent}/{name}.md", text)
             return self._record(result, text)
+
+    def _new_entries(self, parent: str) -> int:
+        """Listing entries a new note in parent adds: the note, plus for each
+        missing folder its entry and the Waypoint folder note the vault seeds
+        (the root itself is not listed, only its folder note)."""
+        added = 1
+        folder = parent
+        while True:
+            try:
+                self._vault.stat(folder)
+            except VaultError as exc:
+                if exc.code != "not_found":
+                    raise
+            else:
+                return added
+            added += 1 if folder == MEMORY_ROOT else 2
+            if folder == MEMORY_ROOT:
+                return added
+            folder = folder.rsplit("/", 1)[0]
 
     def update(
         self,

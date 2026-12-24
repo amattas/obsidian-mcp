@@ -146,7 +146,11 @@ def test_memory_view_is_disjoint_from_notes(root: Path, vault: Vault) -> None:
     memory.create_file(path, "old")
     memory.write_file(path, "new", expected_sha256=memory.read_text(path).sha256)
     assert (root / path).read_text() == "new"
-    assert memory.list_directory(folder)[0]["path"] == path
+    assert [entry["path"] for entry in memory.list_directory(folder)] == [
+        path,
+        "Agents/Memories/Memories.md",
+    ]
+    assert (root / "Agents/Memories/Memories.md").read_bytes() == b"%% Waypoint %%\n"
     with raises_code("invalid_path"):
         memory.list_directory()
     with raises_code("invalid_path"):
@@ -155,7 +159,7 @@ def test_memory_view_is_disjoint_from_notes(root: Path, vault: Vault) -> None:
         memory.move(path, "other.md")
     vault.create_file("Agents/Memories.md", "ordinary")
     agents = vault.list_directory("", depth=3)[0]
-    assert [item["name"] for item in agents["children"]] == ["Memories.md"]
+    assert [item["name"] for item in agents["children"]] == ["Agents.md", "Memories.md"]
 
 
 def _can_lock_vault(root: Path) -> bool:
@@ -719,6 +723,8 @@ def test_stale_expected_sha256_conflicts_and_chaining_works(
 
 def test_create_and_write_results_and_mode(root: Path, vault: Vault) -> None:
     created = vault.create_file("a/b/new.md", "hello\nworld")
+    assert (root / "a/a.md").read_bytes() == b"%% Waypoint %%\n"
+    assert (root / "a/b/b.md").read_bytes() == b"%% Waypoint %%\n"
     assert (root / "a" / "b" / "new.md").read_bytes() == b"hello\nworld"
     assert created["path"] == "a/b/new.md"
     assert created["created"] is True
@@ -782,8 +788,8 @@ def test_failed_write_leaves_original_and_no_temp_file(
 def _rename_mode(mode: str, monkeypatch: pytest.MonkeyPatch) -> list[tuple]:
     """Route Vault's no-replace renames through a spy.
 
-    atomic: the platform's renameat2/renameatx_np, with link(2) banned, so a
-    move is one rename and never a moment where neither name exists.
+    atomic: the platform's renameat2/renameatx_np, with link(2) banned except
+    to publish a new file's temp file, so a move is one rename and never a moment where neither name exists.
     fallback-<ERRNO>: the syscall fails with that errno (ENOSYS: no kernel or
     libc support; EPERM: a seccomp profile that denies unknown syscalls), so
     link+unlink (or check-then-rename) is used as on systems without it.
@@ -794,8 +800,14 @@ def _rename_mode(mode: str, monkeypatch: pytest.MonkeyPatch) -> list[tuple]:
         if real is None:
             pytest.skip("no atomic no-replace rename on this platform")
 
-        def banned(*args, **kwargs):
-            raise AssertionError("link(2) used while the atomic rename works")
+        real_link = vault_mod.os.link
+
+        def banned(src, *args, **kwargs):
+            # A new file (a seeded folder note) is still published by linking
+            # its temp file; only a move must never go through link(2).
+            if not str(src).startswith(vault_mod._TEMP_PREFIX):
+                raise AssertionError("link(2) used while the atomic rename works")
+            real_link(src, *args, **kwargs)
 
         monkeypatch.setattr(vault_mod.os, "link", banned)
 
@@ -865,8 +877,19 @@ def test_move_refusals(
         (lambda r: None, "note.md", "new/place/renamed.md", "file"),
         (lambda r: None, "note.md", "Note.md", "file"),
         (lambda r: (r / "d" / "e").mkdir(parents=True), "d", "x/y", "directory"),
+        (
+            lambda r: (r / "_attachments/d").mkdir(parents=True),
+            "_attachments/d",
+            "visible/d",
+            "directory",
+        ),
     ],
-    ids=["file_new_parents", "case_only", "directory"],
+    ids=[
+        "file_new_parents",
+        "case_only",
+        "directory",
+        "same_basename_from_attachments",
+    ],
 )
 @RENAME_MODES
 def test_move_succeeds(
@@ -898,6 +921,20 @@ def test_move_succeeds(
     assert source not in after or source.casefold() == destination.casefold()
     names = os.listdir(root / Path(destination).parent)
     assert Path(destination).name in names
+    folder = Path(destination) if kind == "directory" else Path(destination).parent
+    while folder.parts:
+        assert after[str(folder / f"{folder.name}.md")] == b"%% Waypoint %%\n"
+        folder = folder.parent
+
+
+def test_move_reports_waypoint_failure_after_rename(
+    root: Path, vault: Vault, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    (root / "old").mkdir()
+    _fail_on_first_call(monkeypatch, "write")
+    result = vault.move("old", "new")
+    assert result["waypoint_error"] == "internal_error"
+    assert (root / "new").is_dir() and not (root / "old").exists()
 
 
 @pytest.mark.parametrize(
@@ -1001,11 +1038,38 @@ def test_delete_moves_to_trash_with_numeric_suffix(
 
 
 def test_create_directory(root: Path, vault: Vault) -> None:
+    (root / "x").mkdir()
     assert vault.create_directory("x/y/z") == {"path": "x/y/z", "created": True}
-    assert (root / "x" / "y" / "z").is_dir()
+    assert (root / "x/y/z/z.md").read_bytes() == b"%% Waypoint %%\n"
+    assert not (root / "x/x.md").exists()
+    assert vault.create_directory("x") == {"path": "x", "created": False}
+    assert (root / "x/x.md").read_bytes() == b"%% Waypoint %%\n"
+    (root / "x/y/y.md").write_text("custom")
     assert vault.create_directory("x/y") == {"path": "x/y", "created": False}
+    assert (root / "x/y/y.md").read_text() == "custom"
     with raises_code("already_exists"):
         vault.create_directory("note.md")
+
+
+@pytest.mark.parametrize(
+    "path", ["F/F.md", "F/f.MD", "É/e\u0301.md", "_attachments/F/f.txt", "F/F.md/x.md"]
+)
+def test_waypoint_respects_explicit_names_and_exclusions(
+    root: Path, vault: Vault, path: str
+) -> None:
+    vault.create_file(path, "explicit")
+    assert (root / path).read_text() == "explicit"
+    assert len(list((root / path.split("/")[0]).iterdir())) == 1
+    if path.startswith("_attachments/"):
+        assert len(list((root / "_attachments/F").iterdir())) == 1
+
+
+def test_folder_note_repair_never_follows_symlink(root: Path, vault: Vault) -> None:
+    (root / "x").mkdir()
+    target = root / "missing"
+    (root / "x/x.md").symlink_to(target)
+    vault.create_directory("x")
+    assert (root / "x/x.md").is_symlink() and not target.exists()
 
 
 def test_concurrent_line_edits_on_one_file_serialise(

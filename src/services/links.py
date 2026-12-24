@@ -36,7 +36,7 @@ from urllib.parse import quote, unquote
 
 import yaml
 
-from .vault import is_memory_path
+from .vault import is_memory_path, waypoint_path
 
 logger = logging.getLogger(__name__)
 
@@ -593,6 +593,7 @@ class LinkIndex:
         self._max_file_size = max_file_size
         self._lock = threading.RLock()
         self._entries: dict[str, _Entry] = {}
+        self._directories: set[str] = set()
         self._resolver = _Resolver(())
         self._out: dict[str, list[tuple[Link, str | None]]] = {}
         self._in: dict[str, list[tuple[str, Link]]] = {}
@@ -647,6 +648,7 @@ class LinkIndex:
             try:
                 # d_type only: the O_NOFOLLOW open of the subfolder is the check.
                 if entry.is_dir(follow_symlinks=False):
+                    self._directories.add(rel)
                     folder.subfolders.append(name)
                     continue
                 info = entry.stat(follow_symlinks=False)  # fstatat, no follow
@@ -738,6 +740,7 @@ class LinkIndex:
             os.close(root_fd)
 
     def _scan(self) -> bool:
+        self._directories.clear()
         seen: set[str] = set()
         changed = False
         with closing(self._walk()) as files:
@@ -1116,10 +1119,31 @@ class LinkIndex:
         old = _clean_path(old_path)
         new = self.destination_on_disk(new_path)
         self.refresh()
+        old = self._on_disk(old)
+        if old == new:
+            return {}, {}
         moves = self._plan_moves(old, new)
-        if not moves:
-            return moves, {}
-        post = _Resolver(moves.get(p, p) for p in self._entries)
+
+        # A new folder note can shadow a short link, even in an unrelated
+        # note or when the source directory contains no indexed files.
+        paths = {moves.get(p, p) for p in self._entries}
+        parts = new.split("/")
+        for depth in range(1, len(parts)):
+            folder = "/".join(parts[:depth])
+            if folder in self._directories:
+                continue
+            marker = waypoint_path(folder)
+            # The next path component may itself reserve the marker name.
+            if marker and _folded(marker) != _folded(f"{folder}/{parts[depth]}"):
+                paths.add(marker)
+        if old in self._directories and (marker := waypoint_path(new)):
+            # A carried file or directory takes precedence over a new note.
+            reserved = _folded(f"{old}/{posixpath.basename(marker)}")
+            if not any(
+                _folded(p) == reserved for p in self._entries.keys() | self._directories
+            ):
+                paths.add(marker)
+        post = _Resolver(paths)
         result: dict[str, str] = {}
         for src, entry in self._entries.items():
             if entry.text is None:
@@ -1147,15 +1171,10 @@ class LinkIndex:
         Exact first, then equal up to Unicode normalisation, then also up to case:
         on APFS Vault opens ``NOTE.md`` for ``note.md`` and NFC for NFD names, and
         links must be planned against the name the index knows. Raises
-        NoteNotFoundError if nothing indexed is at or under ``path`` (e.g. an empty
-        folder) and ValueError if several indexed spellings match equally well.
+        NoteNotFoundError for an unknown path and ValueError if several
+        indexed spellings match equally well.
         """
-        depth = path.count("/") + 1
-        heads = {
-            "/".join(parts[:depth])
-            for parts in (p.split("/") for p in self._entries)
-            if len(parts) >= depth
-        }
+        heads = self._entries.keys() | self._directories
         if path in heads:
             return path
         for fold in (_nfc, _folded):
@@ -1171,9 +1190,6 @@ class LinkIndex:
         raise NoteNotFoundError(f"not in vault index: {path}")
 
     def _plan_moves(self, old: str, new: str) -> dict[str, str]:
-        old = self._on_disk(old)
-        if old == new:
-            return {}
         if old in self._entries:
             moves = {old: new}
         else:

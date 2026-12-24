@@ -744,9 +744,17 @@ def test_invalid_properties_are_malformed(store, folder, meta, blocks):
 
 
 def test_capacity_preserves_access(store, tmp_path, monkeypatch):
+    monkeypatch.setattr("src.services.vault.MAX_LIST_ENTRIES", 1)
+    with pytest.raises(VaultError, match="too_large"):  # note + Memories.md
+        store.add("first", "global")
+    assert not (tmp_path / "Agents/Memories").exists()
+    monkeypatch.setattr("src.services.vault.MAX_LIST_ENTRIES", 3)
+    with pytest.raises(VaultError, match="too_large"):  # + repos/ + repos/repos.md
+        store.add("first", "global", folder="repos")
+    assert not (tmp_path / "Agents/Memories").exists()
     monkeypatch.setattr("src.services.vault.MAX_LIST_ENTRIES", 2)
     a = store.add("x", "global")
-    (tmp_path / "Agents/Memories/readme.txt").write_text("manual")
+    assert (tmp_path / "Agents/Memories/Memories.md").is_file()
     with pytest.raises(VaultError, match="too_large"):
         store.add("y", "global")
     assert store.search()["memories"] == [a]

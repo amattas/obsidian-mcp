@@ -41,6 +41,14 @@ Links are resolved the way Obsidian resolves them. Path lookup in the link index
 | `move_path(source, destination, update_links=True)` | Move or rename a file or folder, repairing links | destructive, idempotent |
 | `delete_path(path)` | Move to `.trash/` | destructive, idempotent |
 
+## Folder Waypoints
+
+When an MCP tool creates a folder, the server adds a same-name folder note. For example, creating `Projects/App/Plan.md` in an empty vault also creates `Projects/Projects.md` and `Projects/App/App.md`. Each folder note starts with `%% Waypoint %%`. The Waypoint plugin in Obsidian builds and updates the links. Configure the plugin to use folder notes inside their folders.
+
+This applies to explicit folder creation, parents created by note writes or moves, and the first memory write that creates `Agents/Memories/`. The memory tools skip any folder note that carries the marker, such as `Memories.md` or `areas/areas.md`. Hidden folders and `_attachments` are excluded.
+
+To add a missing folder note to an existing folder, call `create_directory` on that folder. The server preserves existing files, including empty notes and manually edited indexes. If you explicitly create a same-name note, include the marker in your own content.
+
 ## Shared agent memory
 
 | Tool | Purpose | Effect |
