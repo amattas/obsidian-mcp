@@ -401,6 +401,39 @@ def test_list_directory_shape_order_and_filtering(
     ]
 
 
+@pytest.mark.parametrize(
+    ("change", "raced"),
+    [
+        (None, False),
+        (lambda r: (r / "note.md").rename(r / "renamed.md"), True),
+        (lambda r: (r / "new.md").write_bytes(b"n"), True),
+        (lambda r: (r / "note.md").write_bytes(b"edited"), False),  # not the folder
+    ],
+    ids=["quiet", "renamed", "created", "file_edited"],
+)
+def test_list_directory_raced_reports_a_folder_changed_while_read(
+    root: Path, vault: Vault, monkeypatch: pytest.MonkeyPatch, change, raced
+) -> None:
+    """A folder whose mtime or ctime moved while it was read may have been
+    listed without an entry that was renamed mid-read (readdir is not atomic)."""
+    quiet = vault.list_directory("")
+    scandir = vault_mod.os.scandir
+
+    def changing(fd):
+        if change is not None:
+            change(root)
+        return scandir(fd)
+
+    monkeypatch.setattr(vault_mod.os, "scandir", changing)
+    entries, was_raced = vault.list_directory_raced("")
+    assert was_raced is raced
+    if change is None:
+        assert entries == quiet
+    memory_only = Vault(root, memory_only=True)  # no memory folder yet
+    monkeypatch.undo()
+    assert memory_only.list_directory_raced("Agents/Memories") == ([], False)
+
+
 def test_list_directory_depth_is_capped(root: Path, vault: Vault) -> None:
     (root / "/".join(f"d{i}" for i in range(15))).mkdir(parents=True)
     entries = vault.list_directory("", depth=1000)
@@ -752,6 +785,52 @@ def test_failed_write_leaves_original_and_no_temp_file(
     assert snapshot(root) == before
 
 
+def _rename_mode(mode: str, monkeypatch: pytest.MonkeyPatch) -> list[tuple]:
+    """Route Vault's no-replace renames through a spy.
+
+    atomic: the platform's renameat2/renameatx_np, with link(2) banned except
+    to publish a new file's temp file, so a move is one rename and never a moment where neither name exists.
+    fallback-<ERRNO>: the syscall fails with that errno (ENOSYS: no kernel or
+    libc support; EPERM: a seccomp profile that denies unknown syscalls), so
+    link+unlink (or check-then-rename) is used as on systems without it.
+    """
+    real = vault_mod._rename_noreplace_syscall
+    calls: list[tuple] = []
+    if mode == "atomic":
+        if real is None:
+            pytest.skip("no atomic no-replace rename on this platform")
+
+        real_link = vault_mod.os.link
+
+        def banned(src, *args, **kwargs):
+            # A new file (a seeded folder note) is still published by linking
+            # its temp file; only a move must never go through link(2).
+            if not str(src).startswith(vault_mod._TEMP_PREFIX):
+                raise AssertionError("link(2) used while the atomic rename works")
+            real_link(src, *args, **kwargs)
+
+        monkeypatch.setattr(vault_mod.os, "link", banned)
+
+        def spy(*args):
+            calls.append(args)
+            real(*args)
+    else:
+
+        def spy(*args):
+            calls.append(args)
+            code = getattr(errno, mode.removeprefix("fallback-"))
+            raise OSError(code, "renameat2 unsupported")
+
+    monkeypatch.setattr(vault_mod, "_rename_noreplace_syscall", spy)
+    return calls
+
+
+RENAME_MODES = pytest.mark.parametrize(
+    "mode", ["atomic", "fallback-ENOSYS", "fallback-EPERM"]
+)
+
+
+@RENAME_MODES
 @pytest.mark.parametrize(
     ("setup", "source", "destination", "code"),
     [
@@ -774,13 +853,22 @@ def test_failed_write_leaves_original_and_no_temp_file(
     ],
 )
 def test_move_refusals(
-    root: Path, vault: Vault, setup, source, destination, code
+    root: Path,
+    vault: Vault,
+    monkeypatch: pytest.MonkeyPatch,
+    mode,
+    setup,
+    source,
+    destination,
+    code,
 ) -> None:
     setup(root)
+    calls = _rename_mode(mode, monkeypatch)
     before = snapshot(root)
     with raises_code(code):
         vault.move(source, destination)
-    assert snapshot(root) == before
+    assert snapshot(root) == before  # both names intact
+    assert len(calls) == (code == "already_exists")
 
 
 @pytest.mark.parametrize(
@@ -803,12 +891,24 @@ def test_move_refusals(
         "same_basename_from_attachments",
     ],
 )
+@RENAME_MODES
 def test_move_succeeds(
-    root: Path, vault: Vault, setup, source, destination, kind
+    root: Path,
+    vault: Vault,
+    monkeypatch: pytest.MonkeyPatch,
+    mode,
+    setup,
+    source,
+    destination,
+    kind,
 ) -> None:
     setup(root)
+    calls = _rename_mode(mode, monkeypatch)
     before = snapshot(root)
     result = vault.move(source, destination)
+    if source.casefold() != destination.casefold():
+        # One call publishes the new name and retires the old together.
+        assert len(calls) == 1
     assert result == {"path": destination, "previous_path": source, "type": kind}
     after = snapshot(root)
     moved = {
@@ -857,6 +957,7 @@ def test_without_hard_links_publishing_still_never_clobbers(
         raise OSError(errno.EPERM, "hard links unsupported")
 
     monkeypatch.setattr(vault_mod.os, "link", no_link)
+    _rename_mode("fallback-ENOSYS", monkeypatch)
     before = snapshot(root)
     if code is not None:
         with raises_code(code):

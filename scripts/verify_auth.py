@@ -25,9 +25,7 @@ def redact_result(result: dict) -> dict:
     redacted["api_key"] = masked_key
     redacted["api_key_hash"] = masked_hash
     redacted["endpoints"] = {
-        "mcp": result["endpoints"]["mcp"]
-        .replace(result["api_key"], masked_key)
-        .replace(result["api_key_hash"], masked_hash),
+        "mcp": f"{result['protocol']}://{result['domain']}/app/{masked_key}/{masked_hash}/mcp",
         "health": result["endpoints"]["health"],
     }
     return redacted
@@ -39,7 +37,7 @@ def calculate_mcp_url(
     https: bool = True,
     md5_salt: str = "",
 ) -> dict:
-    """Calculate MCP endpoint URLs with dual-factor authentication"""
+    """Calculate MCP endpoint URLs with path authentication"""
 
     # Calculate hash of API key with optional salt
     if md5_salt:
@@ -72,7 +70,7 @@ def main():
     import argparse
 
     parser = argparse.ArgumentParser(
-        description="Calculate MCP endpoint URLs with dual-factor authentication",
+        description="Calculate MCP endpoint URLs with path authentication",
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog="""
 Examples:
@@ -81,14 +79,8 @@ Examples:
   export MD5_SALT="your-salt"
   python verify_auth.py --domain your-domain.com
 
-  # From command line with salt
-  python verify_auth.py --api-key your-api-key --md5-salt your-salt --domain your-domain.com
-
-  # Without salt (legacy mode)
-  python verify_auth.py --api-key your-api-key --domain your-domain.com
-
-  # Local testing (HTTP)
-  python verify_auth.py --api-key test-key --md5-salt test-salt --domain localhost:8080 --no-https
+  # Local testing with credentials supplied through the environment
+  python verify_auth.py --domain localhost:8080 --no-https
         """,
     )
 
@@ -99,7 +91,7 @@ Examples:
     )
     parser.add_argument(
         "--md5-salt",
-        help="MD5 salt (or set MD5_SALT environment variable)",
+        help="Optional salt for the SHA-256 path hash (or set MD5_SALT)",
         default=os.getenv("MD5_SALT", ""),
     )
     parser.add_argument(
@@ -147,7 +139,7 @@ Examples:
         print(f"API Key:         {output['api_key']}")
         print(f"API Key Hash:    {output['api_key_hash']}")
         print(
-            f"MD5 Salt:        {'Yes (configured)' if output['md5_salt_used'] else 'No (using legacy mode)'}"
+            f"Path salt:        {'Yes (configured)' if output['md5_salt_used'] else 'No (using legacy mode)'}"
         )
         print(f"Domain:          {output['domain']}")
         print(f"Protocol:        {output['protocol']}")
