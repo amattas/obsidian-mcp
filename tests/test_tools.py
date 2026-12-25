@@ -71,6 +71,13 @@ EXPECTED_TOOLS = {
     "create_directory": (False, False, True),
     "move_path": (False, True, True),
     "delete_path": (False, True, True),
+    "list_boards": (True, None, True),
+    "list_threads": (True, None, True),
+    "read_thread": (True, None, True),
+    "check_boards": (True, None, True),
+    "create_thread": (False, False, False),
+    "reply_to_thread": (False, False, False),
+    "set_thread_status": (False, False, True),
 }
 
 
@@ -100,6 +107,13 @@ def test_every_tool_is_registered_with_annotations():
         assert "by path apply only to duplicate copies" in " ".join(
             tools[name].description.split()
         ), name
+    for name in ("create_thread", "reply_to_thread"):
+        assert "self-reported" in tools[name].description, name
+    for name in ("check_boards", "read_thread", "list_threads"):
+        assert "since" in tools[name].parameters["properties"], name
+    assert "latest" in tools["check_boards"].description
+    for name in ("list_boards", "list_threads", "check_boards"):
+        assert "issues" in tools[name].description, name
     for name, (read_only, destructive, idempotent) in EXPECTED_TOOLS.items():
         notes = tools[name].annotations
         assert notes is not None, name
@@ -121,6 +135,53 @@ def test_cannot_move_memory_parent(root, update_links):
     assert result["ok"] is False
     assert (root / "Agents/Memories/m.md").read_text() == "private"
     assert (root / "ref.md").read_text() == files["ref.md"]
+
+
+def test_board_tools_round_trip(root):
+    created = server.create_thread("ops", "Deploy", "claude-code@laptop", "plan?")
+    assert created["ok"] and created["board"] == "ops"
+    first = created["message"]
+    reply = server.reply_to_thread("ops", "deploy", "duet", "ship it")
+    assert reply["ok"] and reply["thread"] == "Deploy"
+    assert reply["message"]["time"] > first["time"]
+    assert server.list_boards()["boards"] == [
+        {"name": "ops", "thread_count": 1, "last_activity": reply["message"]["time"]}
+    ]
+    [summary] = server.list_threads("ops")["threads"]
+    assert (summary["message_count"], summary["last_author"]) == (2, "duet")
+    thread = server.read_thread("ops", "Deploy", since=first["time"])
+    assert [m["content"] for m in thread["messages"]] == ["ship it"]
+    # Boards are reserved: general tools neither see nor write them.
+    assert [e["name"] for e in server.list_directory("Agents")["entries"]] == [
+        "Agents.md"
+    ]
+    blocked = server.read_note("Agents/Boards/ops/Deploy.md")
+    assert blocked["error"]["code"] == "invalid_path"
+    closed = server.set_thread_status("ops", "Deploy", "closed")
+    assert closed["ok"] and closed["changed"]
+    refused = server.reply_to_thread("ops", "Deploy", "duet", "late")
+    assert refused["error"]["code"] == "conflict"
+    assert server.reply_to_thread("ops", "Deploy", "", "x")["error"]["code"] == (
+        "invalid_argument"
+    )
+    assert server.read_thread("ops", "nope")["error"]["code"] == "not_found"
+
+    async def poll():
+        async with fastmcp.Client(server.mcp) as client:
+            result = await client.call_tool("check_boards", {"since": first["time"]})
+            return result.structured_content
+
+    polled = asyncio.run(poll())
+    assert [m["content"] for m in polled["messages"]] == ["ship it"]
+    assert polled["latest"] == reply["message"]["time"]
+
+
+def test_board_reply_too_large_suggests_new_thread(root, monkeypatch):
+    monkeypatch.setenv("MAX_FILE_BYTES", "400")
+    server.reset_services()
+    assert server.create_thread("b", "t", "a", "x" * 100)["ok"]
+    error = server.reply_to_thread("b", "t", "a", "y" * 300)["error"]
+    assert error["code"] == "too_large" and "new thread" in error["message"]
 
 
 @pytest.mark.parametrize(

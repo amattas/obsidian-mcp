@@ -36,7 +36,7 @@ from urllib.parse import quote, unquote
 
 import yaml
 
-from .vault import is_memory_path, waypoint_path
+from .vault import reserved_root, waypoint_path
 
 logger = logging.getLogger(__name__)
 
@@ -642,7 +642,7 @@ class LinkIndex:
         prefix = "".join(f"{p}/" for p in folder.parts)
         for entry in self._list(fd, prefix.rstrip("/")):
             name = entry.name
-            if is_memory_path((*folder.parts, name)):
+            if reserved_root((*folder.parts, name)):
                 continue
             rel = prefix + name
             try:

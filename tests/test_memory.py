@@ -11,12 +11,12 @@ from hashlib import sha256
 import pytest
 
 from src.services.memory import _ID, MemoryStore
-from src.services.vault import Vault, VaultError
+from src.services.vault import MEMORY_ROOT, Vault, VaultError
 
 
 @pytest.fixture
 def store(tmp_path):
-    return MemoryStore(Vault(tmp_path, memory_only=True))
+    return MemoryStore(Vault(tmp_path, area=MEMORY_ROOT))
 
 
 @pytest.fixture
@@ -58,7 +58,7 @@ def test_project_search_and_reconciliation(store, tmp_path):
     assert (removed["path"], removed["moved"]) == (f"Deleted/{p['memory_id']}.md", True)
     assert not (folder / p["path"]).exists()
     assert "npm run lint" not in (folder / removed["path"]).read_text()
-    restarted = MemoryStore(Vault(tmp_path, memory_only=True))
+    restarted = MemoryStore(Vault(tmp_path, area=MEMORY_ROOT))
     assert restarted.search(project=p["project"])["memories"] == [g]
     assert (
         plain(removed)
@@ -107,7 +107,7 @@ def test_competing_writers(store, tmp_path):
 
     def edit(value):
         try:
-            return MemoryStore(Vault(tmp_path, memory_only=True)).update(
+            return MemoryStore(Vault(tmp_path, area=MEMORY_ROOT)).update(
                 original["memory_id"], value, original["sha256"]
             )
         except VaultError as error:
@@ -764,7 +764,7 @@ def test_capacity_preserves_access(store, tmp_path, monkeypatch):
 
 
 def test_preflight_merge_and_preserve_sources_on_failure(tmp_path, monkeypatch):
-    vault = Vault(tmp_path, max_file_bytes=300, memory_only=True)
+    vault = Vault(tmp_path, max_file_bytes=300, area=MEMORY_ROOT)
     store = MemoryStore(vault)
     a, b = [store.add("old", "global", title=t) for t in ("a", "b")]
     changes = [

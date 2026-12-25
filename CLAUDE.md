@@ -20,6 +20,7 @@ src/
     ├── vault.py        # Confined, atomic, fd-relative filesystem access (VaultError codes)
     ├── links.py        # Parser, Obsidian link resolution, graph queries, move planning
     ├── memory.py       # Revision-checked Obsidian records and scoped inventories
+    ├── boards.py       # Agent message boards (threads as notes under Agents/Boards)
     ├── recall.py       # Read-only ranking and excerpt selection
     └── sync.py         # ob login/setup bootstrap and `ob sync --continuous` supervisor
 integrations/hermes/    # Standalone provider, see docs/hermes.md

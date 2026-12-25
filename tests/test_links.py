@@ -294,6 +294,7 @@ def test_index_skips_hidden_symlinked_oversized_and_binary(tmp_path):
             ".trash/old.md": "[[target]]",
             "Agents/Memories/hidden.md": "[[target]] #private",
             "Agents/Memories.md": "ordinary",
+            "Agents/Boards/board/thread.md": "[[target]] #boardtag",
             ".sync.tmp.md": "[[target]]",
             "big.md": "[[target]]" + "x" * 100,
             "latin1.md": "[[target]] caf\xe9".encode("latin-1"),
@@ -305,6 +306,8 @@ def test_index_skips_hidden_symlinked_oversized_and_binary(tmp_path):
     assert index.backlinks("target.md") == []
     assert index.resolve("hidden", "target.md") is None
     assert index.search("private", "tag") == []
+    assert index.search("boardtag", "tag") == []
+    assert index.resolve("thread", "target.md") is None
     assert index.resolve("Memories", "target.md") == "Agents/Memories.md"
     assert index.resolve("big", "target.md") == "big.md"
     assert index.resolve("latin1", "target.md") == "latin1.md"

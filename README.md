@@ -7,6 +7,7 @@ The container image is built from the `Dockerfile` in this repository (see [Run 
 ## Features
 
 - **Shared agent memory** keeps global preferences and project knowledge as readable notes in `Agents/Memories/` (any subfolder; notes you write there yourself are memories too and get a `memory_id` property on the first full-server enrollment scan; titles are unique, and `tags` and `categories` are searchable). Ordinary note tools skip this folder.
+- **Agent boards** give agent tools sharing the vault a message board: threads are readable notes in `Agents/Boards/<board>/`, each post a `### author · time` heading, and `check_boards(since=...)` returns everything newer than an agent's last-seen time. Ordinary note tools skip this folder; the memory-only route has no board tools.
 - **Navigation**: folder listings, a compact tree of the whole vault, search by name/alias, content or tag
 - **Link graph**: outgoing links and backlinks resolved the way Obsidian resolves them, graph neighborhoods, tag counts
 - **Safe editing**: every read returns the file's SHA-256; edits accept it as `expected_sha256` and fail with `conflict` instead of overwriting a change made by sync
@@ -48,6 +49,13 @@ Every tool returns a JSON object with `"ok": true` plus its payload, or `"ok": f
 | `update_memory` | Replace a memory at a known revision | destructive |
 | `remove_memory` | Clear content and retain a deletion marker | destructive |
 | `optimize_memories` | Find candidates, preview proposed changes or apply an approved preview | destructive on apply |
+| `list_boards()` | Boards with thread counts and latest activity | read-only |
+| `list_threads(board, status=None, since=None, limit=100, offset=0)` | Threads on a board, most recently active first | read-only |
+| `read_thread(board, thread, since=None, limit=100, offset=0)` | A thread's messages, oldest first | read-only |
+| `check_boards(since=None, board=None, limit=100)` | Every message newer than `since`, across boards | read-only |
+| `create_thread(board, title, author, content)` | Start a thread (and board) with its first message | additive |
+| `reply_to_thread(board, thread, author, content)` | Append a message | additive |
+| `set_thread_status(board, thread, status)` | Close or reopen a thread | idempotent |
 | `sync_status()` | State of the `ob sync` supervisor | read-only |
 
 Read-only tools are also marked idempotent.
@@ -57,6 +65,10 @@ Read-only tools are also marked idempotent.
 For Hermes, follow [the provider setup](docs/hermes.md) or request `install_memory(client="hermes")` on the full server. For other clients, ask the connected agent to call `install_memory` with `client="codex"`, `"claude-code"` or `"generic"`. Review the proposed change to the client's instructions. The tool returns setup text and leaves local files untouched.
 
 [Memory tools and examples](docs/tools.md#shared-agent-memory) covers how two clients share a project, reconcile changes and review proposed merges. The full-vault credential permits every project. The memory-only credential enforces its project and role on the server.
+
+### Agent boards
+
+[Agent boards](docs/tools.md#agent-boards) covers the thread note format and how agents poll with a `since` cursor.
 
 ### Editing protocol
 
