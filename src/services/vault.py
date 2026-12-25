@@ -76,6 +76,7 @@ import fcntl
 import hashlib
 import logging
 import os
+import re
 import secrets
 import stat as st
 import sys
@@ -675,23 +676,51 @@ def waypoint_path(folder: str) -> str | None:
     return path
 
 
+# The Waypoint plugin keeps an index of a folder in a note named after it,
+# marked with one of these (Landmark is its variant that also lists subfolders).
+WAYPOINT_MARKER = re.compile(r"%% (?:Begin )?(?:Waypoint|Landmark) %%")
+
+
+def is_folder_note(path: str, text: str) -> bool:
+    """A Waypoint index: a note named after its folder that holds the marker. A
+    folder note without a marker is ordinary text, so it is never hidden."""
+    parts = path.split("/")
+    return (
+        len(parts) > 1
+        and parts[-1] == parts[-2] + ".md"
+        and WAYPOINT_MARKER.search(text) is not None
+    )
+
+
 MEMORY_ROOT = "Agents/Memories"
-_MEMORY_PARTS = tuple(MEMORY_ROOT.split("/"))
+BOARDS_ROOT = "Agents/Boards"
+# Subtrees served only by a Vault scoped to them (DECISIONS.md 16 and 24); all
+# share the parent folder, which no Vault may relocate.
+RESERVED_ROOTS = (MEMORY_ROOT, BOARDS_ROOT)
+_RESERVED_KEYS = {root.casefold(): root for root in RESERVED_ROOTS}
+_RESERVED_PARENT = MEMORY_ROOT.split("/")[0]
 
 
-def is_memory_path(parts: tuple[str, ...]) -> bool:
-    """Reserve the same subtree on case-sensitive and insensitive vaults."""
-    return len(parts) >= 2 and _lock_key(parts[:2]) == MEMORY_ROOT.casefold()
+def reserved_root(parts: tuple[str, ...]) -> str | None:
+    """The reserved root holding parts, matched the same way on case-sensitive
+    and insensitive vaults, or None."""
+    if len(parts) < 2:
+        return None
+    return _RESERVED_KEYS.get(_lock_key(parts[:2]))
 
 
 class Vault:
     """Synchronous, thread-safe, confined access to one vault directory."""
 
     def __init__(
-        self, root: Path, max_file_bytes: int = 2_000_000, *, memory_only: bool = False
+        self, root: Path, max_file_bytes: int = 2_000_000, *, area: str | None = None
     ) -> None:
+        """area: None for the general vault (every reserved root refused and
+        hidden), or one of RESERVED_ROOTS to serve only that subtree."""
         if max_file_bytes < 1:
             raise ValueError("max_file_bytes must be positive")
+        if area is not None and area not in RESERVED_ROOTS:
+            raise ValueError("area must be None or a reserved root")
         real = os.path.realpath(root)
         try:
             info = os.stat(real)
@@ -700,7 +729,8 @@ class Vault:
         if not st.S_ISDIR(info.st_mode):
             raise VaultError("not_a_directory", "vault root is not a directory")
         self._root = Path(real)
-        self._memory_only = memory_only
+        self._area = area
+        self._area_parts = tuple(area.split("/")) if area else ()
         self._max_file_bytes = max_file_bytes
         self._locks = _PathLocks()
         self._trash_lock = threading.Lock()
@@ -746,7 +776,7 @@ class Vault:
         return real
 
     def _check_scope(self, segments: tuple[str, ...]) -> None:
-        if is_memory_path(segments) != self._memory_only:
+        if reserved_root(segments) != self._area:
             raise VaultError("invalid_path", "path outside this tool's scope")
 
     def _locate(self, segments: tuple[str, ...], rel_path: str) -> tuple[str, ...]:
@@ -956,8 +986,8 @@ class Vault:
             return self._list_directory(segments, rel, depth, raced)
         except VaultError as exc:
             if (
-                self._memory_only
-                and segments == _MEMORY_PARTS
+                self._area is not None
+                and segments == self._area_parts
                 and exc.code == "not_found"
             ):
                 return []
@@ -1004,7 +1034,7 @@ class Vault:
             if _segment_problem(name) is not None:
                 continue  # dot entries and names the vault cannot address
             rel = _join(prefix, name)
-            if not self._memory_only and is_memory_path(tuple(rel.split("/"))):
+            if self._area is None and reserved_root(tuple(rel.split("/"))):
                 continue
             try:
                 info = dir_entry.stat(follow_symlinks=False)
@@ -1211,8 +1241,10 @@ class Vault:
 
     @staticmethod
     def _check_relocation(parts: tuple[str, ...]) -> None:
-        # A rename of Agents would expose all memories at the destination.
-        if _lock_key(parts) in (_MEMORY_PARTS[0].casefold(), MEMORY_ROOT.casefold()):
+        # A rename of Agents would expose every reserved area at the destination.
+        if _lock_key(parts) == _RESERVED_PARENT.casefold() or (
+            len(parts) == 2 and reserved_root(parts)
+        ):
             raise VaultError("invalid_path", "cannot relocate a reserved directory")
 
     def move(self, source: str, destination: str) -> dict[str, Any]:

@@ -92,6 +92,8 @@ BAD_PATHS = [
     ".trash/x",
     "Agents/Memories",
     "aGENTS/mEMORIES/private.md",
+    "Agents/Boards",
+    "agents/BOARDS/board/thread.md",
     ".hidden.md",
     "a\\b",
     "a\x00b",
@@ -128,38 +130,64 @@ def test_lexically_invalid_paths_rejected_everywhere(
     assert snapshot(tmp_path) == before
 
 
+AREAS = [
+    (vault_mod.MEMORY_ROOT, vault_mod.BOARDS_ROOT),
+    (vault_mod.BOARDS_ROOT, vault_mod.MEMORY_ROOT),
+]
+
+
+@pytest.mark.parametrize("area", vault_mod.RESERVED_ROOTS)
 @pytest.mark.parametrize("op", ["move_source", "move_destination", "delete"])
-def test_memory_parent_cannot_be_relocated(vault: Vault, root: Path, op: str) -> None:
-    (root / "Agents/Memories").mkdir(parents=True)
+def test_reserved_parent_cannot_be_relocated(
+    vault: Vault, root: Path, op: str, area: str
+) -> None:
+    (root / area).mkdir(parents=True)
+    scoped = Vault(root, area=area)
     before = snapshot(root)
     with raises_code("invalid_path"):
         PATH_OPS[op](vault, "Agents")
+    with raises_code("invalid_path"):
+        scoped.move(area, f"{area}/moved") if op != "delete" else scoped.delete(area)
     assert snapshot(root) == before
 
 
-def test_memory_view_is_disjoint_from_notes(root: Path, vault: Vault) -> None:
-    memory = Vault(root, memory_only=True)
-    folder = "Agents/Memories"
-    path = f"{folder}/item.md"
-    assert memory.list_directory(folder) == []
+def test_area_must_be_reserved_root(root: Path) -> None:
+    with pytest.raises(ValueError, match="area"):
+        Vault(root, area="Agents")
+
+
+@pytest.mark.parametrize(("area", "other"), AREAS)
+def test_reserved_view_is_disjoint_from_notes(
+    root: Path, vault: Vault, area: str, other: str
+) -> None:
+    scoped = Vault(root, area=area)
+    leaf = area.rsplit("/", 1)[1]
+    path = f"{area}/item.md"
+    assert scoped.list_directory(area) == []
     assert not (root / "Agents").exists()
-    memory.create_file(path, "old")
-    memory.write_file(path, "new", expected_sha256=memory.read_text(path).sha256)
+    scoped.create_file(path, "old")
+    scoped.write_file(path, "new", expected_sha256=scoped.read_text(path).sha256)
     assert (root / path).read_text() == "new"
-    assert [entry["path"] for entry in memory.list_directory(folder)] == [
-        path,
-        "Agents/Memories/Memories.md",
-    ]
-    assert (root / "Agents/Memories/Memories.md").read_bytes() == b"%% Waypoint %%\n"
+    assert sorted(entry["path"] for entry in scoped.list_directory(area)) == sorted(
+        [path, f"{area}/{leaf}.md"]
+    )
+    assert (root / f"{area}/{leaf}.md").read_bytes() == b"%% Waypoint %%\n"
     with raises_code("invalid_path"):
-        memory.list_directory()
+        scoped.list_directory()
     with raises_code("invalid_path"):
-        memory.read_text("note.md")
+        scoped.read_text("note.md")
     with raises_code("invalid_path"):
-        memory.move(path, "other.md")
-    vault.create_file("Agents/Memories.md", "ordinary")
+        scoped.move(path, "other.md")
+    (root / other).mkdir()
+    (root / other / "x.md").write_text("private")
+    for op in ("stat", "read_text", "create_file", "write_file", "delete"):
+        with raises_code("invalid_path"):
+            PATH_OPS[op](scoped, f"{other}/x.md")
+    with raises_code("invalid_path"):
+        scoped.move(path, f"{other}/item.md")
+    vault.create_file(f"{area}.md", "ordinary")
     agents = vault.list_directory("", depth=3)[0]
-    assert [item["name"] for item in agents["children"]] == ["Agents.md", "Memories.md"]
+    assert [item["name"] for item in agents["children"]] == ["Agents.md", f"{leaf}.md"]
 
 
 def _can_lock_vault(root: Path) -> bool:
@@ -174,7 +202,7 @@ def _can_lock_vault(root: Path) -> bool:
 
 
 def test_memory_write_lock_serializes_stdio_processes(root: Path) -> None:
-    memory = Vault(root, memory_only=True)
+    memory = Vault(root, area=vault_mod.MEMORY_ROOT)
     with ProcessPoolExecutor(
         1, mp_context=multiprocessing.get_context("spawn")
     ) as client:
@@ -429,7 +457,7 @@ def test_list_directory_raced_reports_a_folder_changed_while_read(
     assert was_raced is raced
     if change is None:
         assert entries == quiet
-    memory_only = Vault(root, memory_only=True)  # no memory folder yet
+    memory_only = Vault(root, area=vault_mod.MEMORY_ROOT)  # no memory folder yet
     monkeypatch.undo()
     assert memory_only.list_directory_raced("Agents/Memories") == ([], False)
 

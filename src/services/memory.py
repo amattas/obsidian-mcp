@@ -24,7 +24,7 @@ from uuid import uuid4
 
 from . import recall
 from . import vault as vault_module
-from .vault import MEMORY_ROOT, Vault, VaultError
+from .vault import MEMORY_ROOT, Vault, VaultError, is_folder_note
 
 _ID = re.compile("[0-9a-f]{32}")
 _MAX_CONTENT = 16000
@@ -34,7 +34,6 @@ _MAX_INDEX = 500
 _LISTS = ("tags", "categories")
 _DELETED = "Deleted"
 _ROOT_DEPTH = len(MEMORY_ROOT.split("/"))
-_ROOT_NAME = MEMORY_ROOT.rsplit("/", 1)[-1]
 _KEYS = ("memory_scope", "memory_project", "memory_updated", "memory_deleted")
 # Records written before the properties were namespaced; read, never written.
 _LEGACY = {
@@ -50,9 +49,6 @@ _PROPERTY = re.compile(r"([^\s#:-][^:]*):(?:[ \t]+(.*))?")
 _TITLE_FORBIDDEN = frozenset('*"\\/<>:|?#^[]')
 # Basenames Windows refuses, with or without an extension.
 _RESERVED = re.compile(r"(con|prn|aux|nul|com[1-9]|lpt[1-9])(\..*)?", re.IGNORECASE)
-# The Waypoint plugin keeps an index of a folder in a note named after it,
-# marked with one of these (Landmark is its variant that also lists subfolders).
-_WAYPOINT = re.compile(r"%% (?:Begin )?(?:Waypoint|Landmark) %%")
 # Plain YAML scalars that a YAML 1.1 or 1.2 reader (Obsidian) would retype:
 # numbers (also hex, octal, sexagesimal, .inf, .nan), dates and timestamps,
 # booleans and null.
@@ -568,14 +564,6 @@ def _stem(rel: str) -> str:
     return rel.rsplit("/", 1)[-1][:-3]
 
 
-def _is_folder_note(rel: str, text: str) -> bool:
-    """An expected Waypoint index, not a memory. A folder note without a marker
-    stays a memory so hand-written text is never hidden."""
-    parts = rel.split("/")
-    folder = parts[-2] if len(parts) > 1 else _ROOT_NAME
-    return parts[-1] == folder + ".md" and _WAYPOINT.search(text) is not None
-
-
 def _files(notes: list[_Note]) -> list[Record]:
     """Each copy of a duplicate_id, with what an agent needs to resolve it."""
     return [
@@ -833,7 +821,7 @@ class MemoryStore:
                     inv.issues.append(_issue(rel, exc.code, None))
                 continue
             inv.reserve(found.size)
-            if _is_folder_note(rel, found.text):
+            if is_folder_note(path, found.text):
                 inv.hold(rel, None, found.sha256, reported=False)
                 continue
             try:

@@ -7,12 +7,12 @@ import pytest
 
 from src.services import memory
 from src.services.memory import MemoryStore
-from src.services.vault import Vault, VaultError
+from src.services.vault import MEMORY_ROOT, Vault, VaultError
 
 
 @pytest.fixture
 def store(tmp_path):
-    return MemoryStore(Vault(tmp_path, memory_only=True))
+    return MemoryStore(Vault(tmp_path, area=MEMORY_ROOT))
 
 
 @pytest.fixture
