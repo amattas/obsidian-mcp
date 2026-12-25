@@ -1,0 +1,980 @@
+
+<!doctype html>
+<html lang="en" class="no-js">
+  <head>
+    
+      <meta charset="utf-8">
+      <meta name="viewport" content="width=device-width,initial-scale=1">
+      
+        <meta name="description" content="MCP server for an Obsidian vault kept in sync with Obsidian headless sync">
+      
+      
+      
+        <link rel="canonical" href="https://amattas.github.io/obsidian-mcp/0.1/configuration/">
+      
+      
+      
+        <link rel="prev" href="../getting-started/">
+      
+      
+        <link rel="next" href="../tools/">
+      
+      
+        
+      
+      
+      <link rel="icon" href="../assets/images/favicon.png">
+      <meta name="generator" content="zensical-0.0.72">
+    
+    
+      
+        <title>Configuration - Obsidian MCP</title>
+      
+    
+    
+      
+        
+      
+      <link rel="stylesheet" href="../assets/stylesheets/modern/main.4ab2de0c.min.css">
+      
+      
+
+
+    
+    
+      
+    
+    
+      
+        
+        
+        <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+        <link rel="stylesheet" href="https://fonts.googleapis.com/css?family=Inter:300,300i,400,400i,500,500i,700,700i%7CJetBrains+Mono:400,400i,700,700i&amp;display=fallback">
+        <style>:root{--md-text-font:"Inter";--md-code-font:"JetBrains Mono"}</style>
+      
+    
+    
+    <script>__md_scope=new URL("..",location),__md_scope.pathname.endsWith("/")||(__md_scope=new URL(__md_scope.pathname+"/",location)),__md_hash=e=>[...e].reduce(((e,t)=>(e<<5)-e+t.charCodeAt(0)),0),__md_get=(e,t=localStorage,_=__md_scope)=>JSON.parse(t.getItem(_.pathname+"."+e)),__md_set=(e,t,_=localStorage,a=__md_scope)=>{try{_.setItem(a.pathname+"."+e,JSON.stringify(t))}catch(e){}},document.documentElement.setAttribute("data-platform",navigator.platform)</script>
+    
+      
+
+    
+    
+  </head>
+  
+  
+    <body dir="ltr">
+  
+    
+    <input class="md-toggle" data-md-toggle="drawer" type="checkbox" id="__drawer" autocomplete="off">
+    <input class="md-toggle" data-md-toggle="search" type="checkbox" id="__search" autocomplete="off">
+    <label class="md-overlay" for="__drawer" aria-hidden="true"></label>
+    <div data-md-component="skip">
+      <a href="#__skip" class="md-skip">
+        Skip to content
+      </a>
+    </div>
+    <div data-md-component="announce">
+      
+    </div>
+    
+      <div data-md-color-scheme="default" data-md-component="outdated" hidden>
+        
+      </div>
+    
+    
+      
+
+  
+
+<header class="md-header md-header--shadow" data-md-component="header">
+  <nav class="md-header__inner md-grid" aria-label="Header">
+    <a href="./.." title="Obsidian MCP" class="md-header__button md-logo" aria-label="Obsidian MCP" data-md-component="logo">
+      
+  
+  <svg xmlns="http://www.w3.org/2000/svg" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="2" class="lucide lucide-book-open" viewBox="0 0 24 24"><path d="M12 5v16M20.001 19A2 2 0 0 0 22 17V5a2 2 0 0 0-1.999-2L16 3.002A5 5 0 0 0 12 5a5 5 0 0 0-4-2H4a2 2 0 0 0-2 2v12a2 2 0 0 0 1.999 2H8a5 5 0 0 1 4 2 5 5 0 0 1 4-2z"/></svg>
+
+    </a>
+    <label class="md-header__button md-icon" for="__drawer">
+      
+      <svg xmlns="http://www.w3.org/2000/svg" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="2" class="lucide lucide-menu" viewBox="0 0 24 24"><path d="M4 5h16M4 12h16M4 19h16"/></svg>
+      <span class="md-visually-hidden">Navigation</span>
+    </label>
+    <div class="md-header__title" data-md-component="header-title">
+      <div class="md-header__ellipsis">
+        <div class="md-header__topic">
+          <span class="md-ellipsis">
+            Obsidian MCP
+          </span>
+        </div>
+        <div class="md-header__topic" data-md-component="header-topic">
+          <span class="md-ellipsis">
+            
+              Configuration
+            
+          </span>
+        </div>
+      </div>
+    </div>
+    
+    
+      <script>var palette=__md_get("__palette");if(palette&&palette.color){if("(prefers-color-scheme)"===palette.color.media){var media=matchMedia("(prefers-color-scheme: light)"),input=document.querySelector(media.matches?"[data-md-color-media='(prefers-color-scheme: light)']":"[data-md-color-media='(prefers-color-scheme: dark)']");palette.color.media=input.getAttribute("data-md-color-media"),palette.color.scheme=input.getAttribute("data-md-color-scheme"),palette.color.primary=input.getAttribute("data-md-color-primary"),palette.color.accent=input.getAttribute("data-md-color-accent")}for(var[key,value]of Object.entries(palette.color))document.body.setAttribute("data-md-color-"+key,value)}</script>
+    
+    
+    
+      
+      
+        <label class="md-header__button md-icon" for="__search">
+          
+          <svg xmlns="http://www.w3.org/2000/svg" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="2" class="lucide lucide-search" viewBox="0 0 24 24"><path d="m21 21-4.34-4.34"/><circle cx="11" cy="11" r="8"/></svg>
+          <span class="md-visually-hidden">Search</span>
+        </label>
+        <div class="md-search" data-md-component="search" role="dialog" aria-label="Search">
+  <button type="button" class="md-search__button">
+    Search
+  </button>
+</div>
+      
+    
+    <div class="md-header__source">
+      
+        <a href="https://github.com/amattas/obsidian-mcp" title="Go to repository" class="md-source" data-md-component="source">
+  <div class="md-source__icon md-icon">
+    
+    <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 448 512"><!--! Font Awesome Free 7.3.1 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2026 Fonticons, Inc.--><path fill="currentColor" d="M439.6 236.1 244 40.5c-5.4-5.5-12.8-8.5-20.4-8.5s-15 3-20.4 8.4L162.5 81l51.5 51.5c27.1-9.1 52.7 16.8 43.4 43.7l49.7 49.7c34.2-11.8 61.2 31 35.5 56.7-26.5 26.5-70.2-2.9-56-37.3L240.3 199v121.9c25.3 12.5 22.3 41.8 9.1 55-6.4 6.4-15.2 10.1-24.3 10.1s-17.8-3.6-24.3-10.1c-17.6-17.6-11.1-46.9 11.2-56v-123c-20.8-8.5-24.6-30.7-18.6-45L142.6 101 8.5 235.1C3 240.6 0 247.9 0 255.5s3 15 8.5 20.4l195.6 195.7c5.4 5.4 12.7 8.4 20.4 8.4s15-3 20.4-8.4l194.7-194.7c5.4-5.4 8.4-12.8 8.4-20.4s-3-15-8.4-20.4"/></svg>
+  </div>
+  <div class="md-source__repository">
+    amattas/obsidian-mcp
+  </div>
+</a>
+      
+    </div>
+  </nav>
+  
+</header>
+    
+    <div class="md-container" data-md-component="container">
+      
+      
+        
+          
+        
+      
+      <main class="md-main" data-md-component="main">
+        <div class="md-main__inner md-grid">
+          
+            
+              
+              <div class="md-sidebar md-sidebar--primary" data-md-component="sidebar" data-md-type="navigation" >
+                <div class="md-sidebar__scrollwrap">
+                  <div class="md-sidebar__inner">
+                    
+
+
+
+<nav class="md-nav md-nav--primary" aria-label="Navigation" data-md-level="0">
+  <label class="md-nav__title" for="__drawer">
+    <a href="./.." title="Obsidian MCP" class="md-nav__button md-logo" aria-label="Obsidian MCP" data-md-component="logo">
+      
+  
+  <svg xmlns="http://www.w3.org/2000/svg" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="2" class="lucide lucide-book-open" viewBox="0 0 24 24"><path d="M12 5v16M20.001 19A2 2 0 0 0 22 17V5a2 2 0 0 0-1.999-2L16 3.002A5 5 0 0 0 12 5a5 5 0 0 0-4-2H4a2 2 0 0 0-2 2v12a2 2 0 0 0 1.999 2H8a5 5 0 0 1 4 2 5 5 0 0 1 4-2z"/></svg>
+
+    </a>
+    Obsidian MCP
+  </label>
+  
+    <div class="md-nav__source">
+      <a href="https://github.com/amattas/obsidian-mcp" title="Go to repository" class="md-source" data-md-component="source">
+  <div class="md-source__icon md-icon">
+    
+    <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 448 512"><!--! Font Awesome Free 7.3.1 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2026 Fonticons, Inc.--><path fill="currentColor" d="M439.6 236.1 244 40.5c-5.4-5.5-12.8-8.5-20.4-8.5s-15 3-20.4 8.4L162.5 81l51.5 51.5c27.1-9.1 52.7 16.8 43.4 43.7l49.7 49.7c34.2-11.8 61.2 31 35.5 56.7-26.5 26.5-70.2-2.9-56-37.3L240.3 199v121.9c25.3 12.5 22.3 41.8 9.1 55-6.4 6.4-15.2 10.1-24.3 10.1s-17.8-3.6-24.3-10.1c-17.6-17.6-11.1-46.9 11.2-56v-123c-20.8-8.5-24.6-30.7-18.6-45L142.6 101 8.5 235.1C3 240.6 0 247.9 0 255.5s3 15 8.5 20.4l195.6 195.7c5.4 5.4 12.7 8.4 20.4 8.4s15-3 20.4-8.4l194.7-194.7c5.4-5.4 8.4-12.8 8.4-20.4s-3-15-8.4-20.4"/></svg>
+  </div>
+  <div class="md-source__repository">
+    amattas/obsidian-mcp
+  </div>
+</a>
+    </div>
+  
+  <ul class="md-nav__list" data-md-scrollfix>
+    
+      
+      
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="./.." class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+  Home
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+    
+      
+      
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../getting-started/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+  Getting Started
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+    
+      
+      
+  
+  
+    
+  
+  
+  
+    <li class="md-nav__item md-nav__item--active">
+      
+      
+      
+      
+        
+      
+      
+        <label class="md-nav__link md-nav__link--active" for="__toc">
+          
+  
+  
+  <span class="md-ellipsis">
+    
+  
+  Configuration
+
+    
+  </span>
+  
+  
+
+          <span class="md-nav__icon md-icon"></span>
+        </label>
+      
+      <a href="././" class="md-nav__link md-nav__link--active">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+  Configuration
+
+    
+  </span>
+  
+  
+
+      </a>
+      
+        
+
+
+<nav class="md-nav md-nav--secondary" aria-label="On this page">
+  
+  
+  
+    
+  
+  
+    <label class="md-nav__title" for="__toc">
+      <span class="md-nav__icon md-icon"></span>
+      On this page
+    </label>
+    <ul class="md-nav__list" data-md-component="toc" data-md-scrollfix>
+      
+        <li class="md-nav__item">
+  <a href="#server" class="md-nav__link">
+    <span class="md-ellipsis">
+      <span class="md-typeset">
+        Server
+      </span>
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#obsidian-sync" class="md-nav__link">
+    <span class="md-ellipsis">
+      <span class="md-typeset">
+        Obsidian Sync
+      </span>
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#authentication" class="md-nav__link">
+    <span class="md-ellipsis">
+      <span class="md-typeset">
+        Authentication
+      </span>
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#how-sync-works" class="md-nav__link">
+    <span class="md-ellipsis">
+      <span class="md-typeset">
+        How sync works
+      </span>
+    </span>
+  </a>
+  
+    <nav class="md-nav" aria-label="How sync works">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#sync-logging" class="md-nav__link">
+    <span class="md-ellipsis">
+      <span class="md-typeset">
+        Sync logging
+      </span>
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#sync-states" class="md-nav__link">
+    <span class="md-ellipsis">
+      <span class="md-typeset">
+        Sync states
+      </span>
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#where-ob-keeps-state" class="md-nav__link">
+    <span class="md-ellipsis">
+      <span class="md-typeset">
+        Where <code>ob</code> keeps state
+      </span>
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#docker" class="md-nav__link">
+    <span class="md-ellipsis">
+      <span class="md-typeset">
+        Docker
+      </span>
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#security-notes" class="md-nav__link">
+    <span class="md-ellipsis">
+      <span class="md-typeset">
+        Security notes
+      </span>
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#known-limits" class="md-nav__link">
+    <span class="md-ellipsis">
+      <span class="md-typeset">
+        Known limits
+      </span>
+    </span>
+  </a>
+  
+</li>
+      
+    </ul>
+  
+</nav>
+      
+    </li>
+  
+
+    
+      
+      
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../tools/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+  MCP Tools
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+    
+      
+      
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../api/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+  API Reference
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+    
+  </ul>
+</nav>
+                  </div>
+                </div>
+              </div>
+            
+            
+              
+              <div class="md-sidebar md-sidebar--secondary" data-md-component="sidebar" data-md-type="toc" >
+                <div class="md-sidebar__scrollwrap">
+                  
+                    
+                    
+                    
+                      
+                    
+                    
+                      <input class="md-nav__toggle md-toggle" type="checkbox" id="__toc">
+                      <div class="md-sidebar-button__wrapper">
+                        <label class="md-sidebar-button" for="__toc"></label>
+                      </div>
+                    
+                  
+                  <div class="md-sidebar__inner">
+                    
+
+
+<nav class="md-nav md-nav--secondary" aria-label="On this page">
+  
+  
+  
+    
+  
+  
+    <label class="md-nav__title" for="__toc">
+      <span class="md-nav__icon md-icon"></span>
+      On this page
+    </label>
+    <ul class="md-nav__list" data-md-component="toc" data-md-scrollfix>
+      
+        <li class="md-nav__item">
+  <a href="#server" class="md-nav__link">
+    <span class="md-ellipsis">
+      <span class="md-typeset">
+        Server
+      </span>
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#obsidian-sync" class="md-nav__link">
+    <span class="md-ellipsis">
+      <span class="md-typeset">
+        Obsidian Sync
+      </span>
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#authentication" class="md-nav__link">
+    <span class="md-ellipsis">
+      <span class="md-typeset">
+        Authentication
+      </span>
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#how-sync-works" class="md-nav__link">
+    <span class="md-ellipsis">
+      <span class="md-typeset">
+        How sync works
+      </span>
+    </span>
+  </a>
+  
+    <nav class="md-nav" aria-label="How sync works">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#sync-logging" class="md-nav__link">
+    <span class="md-ellipsis">
+      <span class="md-typeset">
+        Sync logging
+      </span>
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#sync-states" class="md-nav__link">
+    <span class="md-ellipsis">
+      <span class="md-typeset">
+        Sync states
+      </span>
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#where-ob-keeps-state" class="md-nav__link">
+    <span class="md-ellipsis">
+      <span class="md-typeset">
+        Where <code>ob</code> keeps state
+      </span>
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#docker" class="md-nav__link">
+    <span class="md-ellipsis">
+      <span class="md-typeset">
+        Docker
+      </span>
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#security-notes" class="md-nav__link">
+    <span class="md-ellipsis">
+      <span class="md-typeset">
+        Security notes
+      </span>
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#known-limits" class="md-nav__link">
+    <span class="md-ellipsis">
+      <span class="md-typeset">
+        Known limits
+      </span>
+    </span>
+  </a>
+  
+</li>
+      
+    </ul>
+  
+</nav>
+                  </div>
+                </div>
+              </div>
+            
+          
+          
+            <div class="md-content" data-md-component="content">
+              
+              <article class="md-content__inner md-typeset">
+                <a id="__skip" tabindex="-1"></a>
+                
+                  
+
+  
+  
+
+
+<h1 id="configuration">Configuration<a class="headerlink" href="#configuration" title="Permanent link">&para;</a></h1>
+<p>The server reads the environment, plus <code>.env</code> and <code>.env.local</code> in the working directory and in <code>src/</code> (existing environment variables win).</p>
+<h2 id="server">Server<a class="headerlink" href="#server" title="Permanent link">&para;</a></h2>
+<table>
+<thead>
+<tr>
+<th>Variable</th>
+<th>Default</th>
+<th>Description</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>MCP_API_KEY</code></td>
+<td>unset (unauthenticated, loopback <code>HOST</code> only)</td>
+<td>API key in the endpoint path</td>
+</tr>
+<tr>
+<td><code>MD5_SALT</code></td>
+<td>empty</td>
+<td>Salt prepended to the key before SHA-256 hashing</td>
+</tr>
+<tr>
+<td><code>HOST</code></td>
+<td><code>0.0.0.0</code></td>
+<td>Bind address. Surrounding whitespace is trimmed, case is ignored and one pair of IPv6 brackets is dropped (<code>[::1]</code> binds <code>::1</code>); that one value is checked, bound and logged. Without <code>MCP_API_KEY</code> only <code>localhost</code>, <code>127.0.0.0/8</code> and <code>::1</code> are accepted (not <code>::ffff:127.0.0.1</code>, <code>::1%lo0</code> or <code>[[::1]]</code>). Exits 1 with one line on stderr if there is no key and <code>HOST</code> is not loopback, or if <code>HOST</code>/<code>PORT</code> cannot be bound (address not configured, port in use, name not resolvable or encodable)</td>
+</tr>
+<tr>
+<td><code>PORT</code></td>
+<td><code>8080</code></td>
+<td>Listen port, an integer from 1 to 65535 (surrounding whitespace allowed); anything else exits 1 with a message on stderr</td>
+</tr>
+<tr>
+<td><code>DEBUG</code></td>
+<td><code>false</code></td>
+<td><code>true</code> enables debug logging</td>
+</tr>
+<tr>
+<td><code>VAULT_PATH</code></td>
+<td>required</td>
+<td>Vault directory; created (mode 0700) if missing</td>
+</tr>
+<tr>
+<td><code>MAX_FILE_BYTES</code></td>
+<td><code>2000000</code></td>
+<td>Largest file read, written or indexed, in bytes</td>
+</tr>
+</tbody>
+</table>
+<h2 id="obsidian-sync">Obsidian Sync<a class="headerlink" href="#obsidian-sync" title="Permanent link">&para;</a></h2>
+<table>
+<thead>
+<tr>
+<th>Variable</th>
+<th>Default</th>
+<th>Description</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>OBSIDIAN_SYNC_ENABLED</code></td>
+<td><code>true</code></td>
+<td><code>false</code> runs the server without <code>ob sync</code></td>
+</tr>
+<tr>
+<td><code>OB_PATH</code></td>
+<td><code>ob</code></td>
+<td>Path to the <code>ob</code> executable</td>
+</tr>
+<tr>
+<td><code>OBSIDIAN_VAULT</code></td>
+<td>unset</td>
+<td>Remote vault name or id; required until the vault directory is linked</td>
+</tr>
+<tr>
+<td><code>OBSIDIAN_DEVICE_NAME</code></td>
+<td><code>obsidian-mcp</code></td>
+<td>Device name shown in Obsidian Sync (<code>ob</code>'s own default is the hostname, which changes on every rollout)</td>
+</tr>
+<tr>
+<td><code>OBSIDIAN_EMAIL</code></td>
+<td>unset</td>
+<td>Obsidian account email; required whenever a login is needed</td>
+</tr>
+<tr>
+<td><code>OBSIDIAN_PASSWORD</code></td>
+<td>unset</td>
+<td>Obsidian account password; required whenever a login is needed</td>
+</tr>
+<tr>
+<td><code>OBSIDIAN_VAULT_PASSWORD</code></td>
+<td>unset</td>
+<td>End-to-end encryption password of the remote vault (for the first link)</td>
+</tr>
+<tr>
+<td><code>OBSIDIAN_TOTP_SECRET</code></td>
+<td>unset</td>
+<td>Base32 TOTP seed if the account uses 2FA; the server derives the current code</td>
+</tr>
+<tr>
+<td><code>XDG_CONFIG_HOME</code></td>
+<td><code>$HOME/.config</code></td>
+<td>On Linux, <code>ob</code> keeps its state in <code>$XDG_CONFIG_HOME/obsidian-headless</code>; point it at persistent storage</td>
+</tr>
+</tbody>
+</table>
+<p><code>OBSIDIAN_SYNC_ENABLED</code> accepts <code>1/true/yes/on</code> and <code>0/false/no/off</code>. Any other value, a missing <code>VAULT_PATH</code> with sync enabled, or an invalid TOTP seed puts sync in the <code>failed</code> state at startup.</p>
+<p>The docker image defaults to <code>HOME=/data/home</code>, <code>XDG_CONFIG_HOME=/data/home/.config</code> and <code>VAULT_PATH=/data/vault</code>.</p>
+<h2 id="authentication">Authentication<a class="headerlink" href="#authentication" title="Permanent link">&para;</a></h2>
+<p>The MCP endpoint is served only under a path that carries the API key and a hash of it:</p>
+<div class="language-text highlight"><pre><span></span><code><span id="__span-0-1"><a id="__codelineno-0-1" name="__codelineno-0-1" href="#__codelineno-0-1"></a>https://your-domain.com/app/{MCP_API_KEY}/{HASH}/mcp
+</span></code></pre></div>
+<p><code>HASH</code> is the hex <strong>SHA-256</strong> of <code>MD5_SALT + MCP_API_KEY</code>, or of the key alone when no salt is set. The variable is called <code>MD5_SALT</code> for compatibility with the sibling servers; no MD5 is involved.</p>
+<ul>
+<li><code>/app/health</code> is public and returns only status, version, whether services are initialized, and the sync state.</li>
+<li>Any other path under <code>/app/</code> that does not start with the correct <code>/app/{MCP_API_KEY}/{HASH}/</code> prefix (wrong key or hash, missing parts, the bare prefix without a trailing path) is answered with an empty 404 after a 30-second delay (tarpit, against brute force). This happens before, and independently of, vault initialization, so a wrong guess looks the same whether or not the vault is available. Failed attempts are logged with the source IP, never with the path.</li>
+<li>A request with the correct prefix but an unknown subpath (anything other than <code>.../mcp</code>) gets a plain 404 without the delay. Only requests with the correct prefix initialize the vault services, and only they can get a 503 when that initialization fails.</li>
+<li>The key may contain only ASCII letters and digits, <code>-</code> and <code>_</code>, with at least one letter or digit (no other characters, no non-ASCII letters, no trailing newline). Any other key stops the server at startup; the message never repeats the key. Generate one with <code>openssl rand -hex 32</code>.</li>
+<li>Without <code>MCP_API_KEY</code> (unset or empty) the server runs unauthenticated at <code>/mcp</code>, and only on a loopback address: it refuses to start, with a message on stderr and exit status 1, unless <code>HOST</code> is <code>localhost</code>, an address in <code>127.0.0.0/8</code> or <code>::1</code> (surrounding whitespace, case and one pair of IPv6 brackets do not matter: <code>[::1]</code> binds <code>::1</code>; IPv4-mapped and zone-scoped forms such as <code>::ffff:127.0.0.1</code> or <code>::1%lo0</code>, and <code>[[::1]]</code>, are refused). Before logging endpoints or starting uvicorn the server test-binds every address <code>HOST</code> resolves to on <code>PORT</code>, and exits 1 with <code>Cannot listen on HOST=... PORT=...: &lt;reason&gt;</code> if one fails. The default <code>HOST</code> is <code>0.0.0.0</code>, so a keyless start needs <code>HOST=127.0.0.1</code> (or a key). In that mode every request, <code>/app/health</code> included, needs a loopback <code>Host</code> header (else 421) and, if it sends an <code>Origin</code>, a loopback one (else 403, <code>Origin: null</code> included). The check runs before the vault is initialized (DNS-rebinding protection). With a key, <code>/app/health</code> is public for any <code>Host</code>.</li>
+<li>Only <code>python -m src.server_remote</code> serves HTTP, and only it applies the path authentication and the bind check. <code>python -m src.server</code> is stdio-only, whatever <code>FASTMCP_TRANSPORT</code> says. Do not serve the <code>mcp</code> object from <code>src/server.py</code> over HTTP in any other way: it would have no authentication.</li>
+</ul>
+<p>Calculate the endpoint URL with <code>scripts/verify_auth.py</code>. It redacts the key and hash unless you pass <code>--show-secrets</code>:</p>
+<div class="language-bash highlight"><pre><span></span><code><span id="__span-1-1"><a id="__codelineno-1-1" name="__codelineno-1-1" href="#__codelineno-1-1"></a>python<span class="w"> </span>scripts/verify_auth.py<span class="w"> </span>--api-key<span class="w"> </span><span class="s2">"</span><span class="nv">$MCP_API_KEY</span><span class="s2">"</span><span class="w"> </span>--md5-salt<span class="w"> </span><span class="s2">"</span><span class="nv">$MD5_SALT</span><span class="s2">"</span><span class="w"> </span>--domain<span class="w"> </span>your-domain.com<span class="w"> </span>--show-secrets
+</span><span id="__span-1-2"><a id="__codelineno-1-2" name="__codelineno-1-2" href="#__codelineno-1-2"></a>python<span class="w"> </span>scripts/verify_auth.py<span class="w"> </span>--domain<span class="w"> </span>localhost:8080<span class="w"> </span>--no-https<span class="w">   </span><span class="c1"># reads MCP_API_KEY / MD5_SALT from the environment</span>
+</span></code></pre></div>
+<h2 id="how-sync-works">How sync works<a class="headerlink" href="#how-sync-works" title="Permanent link">&para;</a></h2>
+<p>When the HTTP server starts, a supervisor runs in the background. The server is healthy and serves the vault while it settles.</p>
+<ol>
+<li><strong>Bootstrap</strong> (before every start or restart, idempotent, local checks only):<ul>
+<li><code>ob sync-list-local --json</code>: is <code>VAULT_PATH</code> already linked?</li>
+<li><code>ob sync-status</code>: is a login token stored?</li>
+<li>If either is missing: <code>ob login --email ... [--mfa &lt;code&gt;]</code> with the password on stdin, then (if not linked) <code>ob sync-setup --vault $OBSIDIAN_VAULT --path $VAULT_PATH --device-name ...</code> with the vault password on stdin.</li>
+</ul>
+</li>
+<li><strong>Run</strong> <code>ob sync --path $VAULT_PATH --continuous</code> as a child in its own process group, with an allow-listed environment (no <code>OBSIDIAN_*</code>, <code>MCP_*</code> or cloud credentials).</li>
+<li><strong>Supervise</strong>: transient failures back off from 2 s to 5 min. Credential or configuration failures (bad password, missing vault, expired subscription, missing native addon) go to <code>failed</code> and back off from 15 min to 6 h. A rejected token triggers one fresh login. All <code>ob</code> output is redacted before it is logged.</li>
+<li><strong>Stop</strong> on shutdown: SIGTERM to the group, SIGKILL after 20 s.</li>
+</ol>
+<h3 id="sync-logging">Sync logging<a class="headerlink" href="#sync-logging" title="Permanent link">&para;</a></h3>
+<p><code>ob</code> prints a line per file with the note's vault-relative path, and its errors often contain paths too. Note names are private and logs usually leave the host, so <code>ob</code>'s own lines are logged at DEBUG only. At INFO and above the supervisor logs:</p>
+<table>
+<thead>
+<tr>
+<th>Level</th>
+<th>Record</th>
+<th>When</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>INFO</td>
+<td><code>ob[&lt;pid&gt;]: sync activity: downloaded=N uploaded=N deleted=N</code></td>
+<td>At most once per 30 s while files move, and once when <code>ob</code> exits. Counts lines that start with <code>Downloading</code>, <code>Uploading</code> and <code>Deleting</code> / <code>Removing local-only</code></td>
+</tr>
+<tr>
+<td>INFO</td>
+<td><code>ob[&lt;pid&gt;]: &lt;status&gt;</code></td>
+<td>Only these exact <code>ob</code> lines: <code>Starting sync:</code>, <code>Waiting to connect to server</code>, <code>Connecting...</code>, <code>Connection successful. Detecting changes...</code>, <code>Disconnected from server</code>, <code>Fully synced</code>, <code>Received signal to shut down...</code></td>
+</tr>
+<tr>
+<td>WARNING</td>
+<td><code>ob[&lt;pid&gt;]: N lines of error output withheld; enable DEBUG to see them</code></td>
+<td>Same rate as the activity summary</td>
+</tr>
+<tr>
+<td>WARNING</td>
+<td><code>Obsidian sync &lt;state&gt;: &lt;reason&gt; (retrying in Ns)[; ob output withheld, enable DEBUG to see it]</code></td>
+<td>Each back-off. The reason is the supervisor's own wording (exit code, expired subscription, rejected token, ...)</td>
+</tr>
+</tbody>
+</table>
+<p>Any other <code>ob</code> line, including <code>ob login</code> and <code>ob sync-setup</code> output, is DEBUG-only. <code>sync_status()</code> still returns the full <code>last_error</code>, <code>ob</code>'s detail included, to the authenticated client. The full per-file record stays in <code>sync.log</code> on the volume (below).</p>
+<h3 id="sync-states">Sync states<a class="headerlink" href="#sync-states" title="Permanent link">&para;</a></h3>
+<table>
+<thead>
+<tr>
+<th>State</th>
+<th>Meaning</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>disabled</code></td>
+<td><code>OBSIDIAN_SYNC_ENABLED</code> is false</td>
+</tr>
+<tr>
+<td><code>starting</code></td>
+<td>Supervisor is starting</td>
+</tr>
+<tr>
+<td><code>bootstrapping</code></td>
+<td>Checking the link and login, or running <code>ob login</code> / <code>ob sync-setup</code></td>
+</tr>
+<tr>
+<td><code>running</code></td>
+<td><code>ob sync --continuous</code> is running</td>
+</tr>
+<tr>
+<td><code>backoff</code></td>
+<td>A transient failure; waiting to restart</td>
+</tr>
+<tr>
+<td><code>failed</code></td>
+<td>A credential or configuration problem; retries on the long back-off</td>
+</tr>
+<tr>
+<td><code>stopped</code></td>
+<td>Shut down</td>
+</tr>
+</tbody>
+</table>
+<p><code>sync_status()</code> and <code>/app/health</code> report the state. <code>/app/health</code> stays 200 when sync is <code>failed</code>: a credentials problem is not a liveness failure.</p>
+<h3 id="where-ob-keeps-state">Where <code>ob</code> keeps state<a class="headerlink" href="#where-ob-keeps-state" title="Permanent link">&para;</a></h3>
+<p>On Linux <code>ob</code> uses <code>$XDG_CONFIG_HOME/obsidian-headless</code> (else <code>$HOME/.config/obsidian-headless</code>); on macOS and Windows, <code>$HOME/.obsidian-headless</code>. It holds:</p>
+<ul>
+<li><code>auth_token</code>: the account login token</li>
+<li><code>sync/&lt;vaultId&gt;/config.json</code>: the linked vault path and the <strong>derived vault encryption key</strong></li>
+<li><code>sync/&lt;vaultId&gt;/state.db</code>: the sync database</li>
+<li><code>sync/&lt;vaultId&gt;/sync.log</code>: all <code>ob sync</code> output, appended and never rotated</li>
+</ul>
+<p>In a container keep <code>XDG_CONFIG_HOME</code> on the persistent volume so the login and the vault link survive restarts. <code>ob</code> also writes <code>.obsidian/</code> and a lock directory <code>.obsidian/.sync.lock</code> inside the vault, and ignores every path with a component starting with <code>.</code>. Only one <code>ob sync</code> may run per vault.</p>
+<h2 id="docker">Docker<a class="headerlink" href="#docker" title="Permanent link">&para;</a></h2>
+<p>The <code>Dockerfile</code> builds a two-stage <code>python:3.14-slim</code> image with Node 22 and the pinned <code>ob</code> CLI. <code>ob</code> is installed with <code>npm ci</code> under the repository's <code>.npmrc</code> (install scripts off). The only install step that runs is <code>better-sqlite3</code>'s, and the build fails if the addon does not load. The image runs as uid/gid 1000 under <code>tini</code> (PID 1, reaps the <code>ob</code> processes), starts <code>python -m src.server_remote</code> on port 8080, and needs no writable path except <code>/data</code> and <code>/tmp</code>, so it runs with a read-only root filesystem.</p>
+<p><code>docker-compose.yml</code> runs it with a read-only root, <code>/tmp</code> as tmpfs, uid 1000, all capabilities dropped, a named volume at <code>/data</code> and a 45 s stop grace period. Put <code>MCP_API_KEY</code>, <code>MD5_SALT</code> and, for sync, <code>OBSIDIAN_SYNC_ENABLED=true</code> plus the <code>OBSIDIAN_*</code> variables in a git-ignored <code>.env</code> next to it. Sync is off by default, and the published port is bound to 127.0.0.1 only. <code>MCP_API_KEY</code> is required: inside the container the server binds <code>0.0.0.0</code>, so without a key it refuses to start (see <a href="#authentication">Authentication</a>).</p>
+<p>A shutdown can take about 37 s (10 s uvicorn graceful shutdown, then up to 20 s for <code>ob</code> to stop, then SIGKILL and the reap). Give an orchestrated deployment a termination grace period of at least 40 s, and run the server under an init process (<code>tini</code>, <code>docker run --init</code>).</p>
+<h2 id="security-notes">Security notes<a class="headerlink" href="#security-notes" title="Permanent link">&para;</a></h2>
+<ul>
+<li><strong>Secrets at rest</strong>: the <code>ob</code> state directory holds the account token and the derived vault encryption key. Anyone who can read that volume can read the vault. Protect it like the passwords themselves.</li>
+<li><strong>Key in the URL</strong>: the API key and its hash are part of the endpoint path. Use HTTPS only, keep access logs off, and make sure proxies in front do not log paths. The server disables uvicorn's access log. Redaction applies to every log record in the process as it is created (any logger, including FastMCP's and uvicorn's, and handlers added later); a record that cannot be redacted is replaced by a placeholder. If the access log is turned on anyway (or <code>--log-level trace</code>), a request target is printed only when it is exactly <code>/app/health</code>; every other target, including its query string, is shown as <code>[REDACTED]</code>, and the scope's query string, root path and headers are always hidden. Other log messages, arguments (including dicts with a <code>path</code> key), tracebacks and stack info only have the exact key and hash masked (case-insensitively, also when percent-encoded), so vault paths stay readable. A key shorter than 8 characters is not masked (startup warns about it); its hash always is. Fields added with <code>extra=</code> and records built with <code>logging.makeLogRecord</code> bypass redaction; the server uses neither.</li>
+<li><strong>DEBUG logging is not for production</strong>: with <code>DEBUG=true</code>, the vault service logs the paths it is given, the sync supervisor logs every <code>ob</code> output line (note paths included), and <code>sse_starlette</code> logs every response chunk, so anything a client puts into a tool argument, its own key included, can end up in the log. Without it, the sync supervisor and the link index log no note names (see <a href="#sync-logging">Sync logging</a>); a traceback of an unexpected error can still contain one.</li>
+<li><strong>Credentials in the environment</strong>: the account and vault passwords come from the environment and reach <code>ob</code> on stdin. Only the email and the short-lived TOTP code appear in the process list during login. Remove them once the volume is linked.</li>
+<li><strong>One sync client per device</strong>: do not run the Obsidian desktop app's Sync and headless sync on the same device; they would sync the same files against each other.</li>
+<li><strong>Tool access is full read/write</strong> to the vault (dot-folders excepted). Treat the endpoint URL as a credential.</li>
+</ul>
+<h2 id="known-limits">Known limits<a class="headerlink" href="#known-limits" title="Permanent link">&para;</a></h2>
+<ul>
+<li>Files larger than <code>MAX_FILE_BYTES</code> (2 MB by default) are not read, written or indexed.</li>
+<li><code>ob</code> on Linux watches directories with inotify. A missed event (for example the inotify watch limit) is only recovered by restarting <code>ob sync</code>.</li>
+<li>Remote downloads are written in place by <code>ob</code>, so a reader can briefly see a partial file.</li>
+<li><code>ob</code> matches the vault path lexically; always use the same spelling of <code>VAULT_PATH</code>.</li>
+<li><code>sync.log</code> is never rotated by <code>ob</code>.</li>
+<li>Tested against <code>obsidian-headless</code> 0.0.14 on arm64; amd64 and a fresh Kubernetes volume are not covered by the recorded tests (see <code>DECISIONS.md</code>).</li>
+</ul>
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+                
+              </article>
+            </div>
+          
+          
+<script>var target=document.getElementById(location.hash.slice(1));target&&target.name&&(target.checked=target.name.startsWith("__tabbed_"))</script>
+        </div>
+        
+          <button type="button" class="md-top md-icon" data-md-component="top" hidden>
+  
+  <svg xmlns="http://www.w3.org/2000/svg" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="2" class="lucide lucide-circle-arrow-up" viewBox="0 0 24 24"><circle cx="12" cy="12" r="10"/><path d="m16 12-4-4-4 4M12 16V8"/></svg>
+  Back to top
+</button>
+        
+      </main>
+      
+        <footer class="md-footer">
+  
+  <div class="md-footer-meta md-typeset">
+    <div class="md-footer-meta__inner md-grid">
+      <div class="md-copyright">
+  
+  
+    Made with
+    <a href="https://zensical.org/" target="_blank" rel="noopener">
+      Zensical
+    </a>
+  
+</div>
+      
+    </div>
+  </div>
+</footer>
+      
+    </div>
+    <div class="md-dialog" data-md-component="dialog" role="status" aria-atomic="true">
+      <div class="md-dialog__inner md-typeset"></div>
+    </div>
+    
+    
+    
+      
+      
+      
+      
+        
+        
+      <script id="__config" type="application/json">{"annotate":null,"base":"..","features":["navigation.sections","navigation.top","content.code.copy"],"redirect":null,"search":"../assets/javascripts/workers/search.c47bb847.min.js","tags":null,"translations":{"clipboard.copied":"Copied to clipboard","clipboard.copy":"Copy to clipboard","clipboard.error":"Could not copy to clipboard","search.result.more.one":"1 more on this page","search.result.more.other":"# more on this page","search.result.none":"No matching documents","search.result.one":"1 matching document","search.result.other":"# matching documents","search.result.placeholder":"Type to start searching","search.result.term.missing":"Missing","select.version":"Select version"},"version":{"default":"latest","provider":"mike"}}</script>
+    
+    
+      <script src="../assets/javascripts/bundle.10ee5ab6.min.js"></script>
+      
+    
+  </body>
+</html>
