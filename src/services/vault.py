@@ -693,8 +693,10 @@ def is_folder_note(path: str, text: str) -> bool:
 
 
 MEMORY_ROOT = "Agents/Memories"
+# Notes left by the agent boards feature removed in 0.5.0 (DECISIONS.md 25). No
+# tool serves them; the root stays reserved so general tools still skip them.
 BOARDS_ROOT = "Agents/Boards"
-# Subtrees served only by a Vault scoped to them (DECISIONS.md 16 and 24); all
+# Subtrees the general vault refuses and hides (DECISIONS.md 16 and 25); all
 # share the parent folder, which no Vault may relocate.
 RESERVED_ROOTS = (MEMORY_ROOT, BOARDS_ROOT)
 _RESERVED_KEYS = {root.casefold(): root for root in RESERVED_ROOTS}
